@@ -15,6 +15,7 @@ SUPPORTED_PIPELINE_STEPS = {
     "unlock": "PDF 权限解密",
     "wordformat": "Word 排版规整",
     "word2pdf": "Office 转 PDF",
+    "pdflinkfix": "PDF 外链相对化修复",
     "rmblank": "空白页智能清理",
     "pdf2img": "PDF 转图片",
     "img2pdf": "图片合成 PDF",
@@ -32,6 +33,7 @@ _STEP_SUPPORTED_EXTS = {
     "unlock": {".pdf"},
     "wordformat": {".docx", ".doc"},
     "word2pdf": {".doc", ".docx", ".xls", ".xlsx"},
+    "pdflinkfix": {".pdf"},
     "rmblank": {".pdf", ".doc", ".docx"},
     "pdf2img": {".pdf"},
     "img2pdf": _IMAGE_EXTS,
@@ -53,6 +55,7 @@ def _collect_pipeline_inputs(
     exclude_merge_stem: str = "",
     exclude_formatted: bool = False,
     exclude_sanitized: bool = False,
+    exclude_linkfixed: bool = False,
 ) -> Tuple[List[Path], Path]:
     raw_items: List[str] = []
     if isinstance(target_paths, str):
@@ -78,6 +81,7 @@ def _collect_pipeline_inputs(
     blankbak_pat = re.compile(r"\.blankbak(?:_\d+)?(?: \(\d+\))?$", re.IGNORECASE)
     formatted_pat = re.compile(r"_已排版(?: \(\d+\))?$", re.IGNORECASE)
     sanitized_pat = re.compile(r"_已脱敏(?: \(\d+\))?$", re.IGNORECASE)
+    linkfixed_pat = re.compile(r"_已修链接(?: \(\d+\))?$", re.IGNORECASE)
 
     for raw in raw_items:
         p = Path(raw).resolve()
@@ -103,6 +107,7 @@ def _collect_pipeline_inputs(
                     and not blankbak_pat.search(f.stem)
                     and not (exclude_formatted and formatted_pat.search(f.stem))
                     and not (exclude_sanitized and sanitized_pat.search(f.stem))
+                    and not (exclude_linkfixed and linkfixed_pat.search(f.stem))
                     and not (merge_excl_pat and merge_excl_pat.fullmatch(f.name))
                 ):
                     key = str(f.resolve()).lower()
@@ -290,6 +295,22 @@ def _resolve_internal_target(
     return target_idx, to_pt
 
 
+def _is_safe_rel_external_file(rel_path: str) -> bool:
+    """校验待还原的外部相对文件路径是否安全（无盘符、无控制字符、无 .. 穿越、仅限安全附件扩展名）。"""
+    import core_pdf_link_fix
+
+    if not isinstance(rel_path, str):
+        return False
+    s = rel_path.strip().replace("\\", "/")
+    if not s or s.startswith("/") or ":" in s or core_pdf_link_fix._CONTROL_CHAR_RE.search(s):
+        return False
+    segs = [seg for seg in s.split("/") if seg]
+    if not segs or any(seg in (".", "..") for seg in segs):
+        return False
+    ext = Path(segs[-1]).suffix.lower()
+    return ext in core_pdf_link_fix._ALLOWED_EXTS and ext not in core_pdf_link_fix._DANGEROUS_EXTS
+
+
 def _extract_pdf_structure(pdf_path: Path) -> Optional[Dict[str, Any]]:
     """
     提取原 PDF 的目录书签树（TOC）与正文页内可点击跳转链接（LINK_GOTO / LINK_NAMED / LINK_URI），
@@ -404,8 +425,10 @@ def _extract_pdf_structure(pdf_path: Path) -> Optional[Dict[str, Any]]:
                 p_rect = page.rect
                 old_src_w, old_src_h = page_sizes[p_idx]
                 extracted_links: List[Dict[str, Any]] = []
+                raw_links_list = page.get_links() or []
 
                 ln = getattr(page, "first_link", None)
+                ln_idx = 0
                 while ln is not None:
                     try:
                         dest_obj = ln.dest
@@ -418,6 +441,7 @@ def _extract_pdf_structure(pdf_path: Path) -> Optional[Dict[str, Any]]:
                             or fr.height <= 0.5
                         ):
                             ln = ln.next
+                            ln_idx += 1
                             continue
 
                         from_box = (
@@ -473,9 +497,45 @@ def _extract_pdf_structure(pdf_path: Path) -> Optional[Dict[str, Any]]:
                                     "from": from_box,
                                     "uri": uri,
                                 })
+                        elif kind in (fitz.LINK_LAUNCH, fitz.LINK_GOTOR):
+                            import urllib.parse
+                            import core_pdf_link_fix
+
+                            # 优先从关联 xref 精确读取 /A/S（区分 /Launch 与 /GoToR）与 /UF 路径
+                            xref = 0
+                            if ln_idx < len(raw_links_list):
+                                xref = int(raw_links_list[ln_idx].get("xref") or 0)
+                            ext_action = ""
+                            rel_file = ""
+                            ext_page = 0
+                            if xref > 0:
+                                act_n, raw_p, exp_p = core_pdf_link_fix._parse_link_action(doc, xref)
+                                if act_n in ("Launch", "GoToR"):
+                                    ext_action = act_n
+                                    rel_file = raw_p
+                                    ext_page = exp_p
+                            if not rel_file and dest_obj is not None:
+                                fs_raw = str(getattr(dest_obj, "file_spec", None) or "").strip()
+                                rel_file = urllib.parse.unquote(fs_raw).replace("\\", "/")
+                                dp = getattr(dest_obj, "page", 0)
+                                if isinstance(dp, int) and not isinstance(dp, bool) and dp > 0:
+                                    ext_page = dp
+                            if not ext_action:
+                                ext_action = "GoToR" if (
+                                    Path(rel_file).suffix.lower() == ".pdf" and kind == fitz.LINK_GOTOR
+                                ) else "Launch"
+                            if _is_safe_rel_external_file(rel_file):
+                                extracted_links.append({
+                                    "kind": "EXT_FILE",
+                                    "action": ext_action,
+                                    "from": from_box,
+                                    "file": rel_file.replace("\\", "/"),
+                                    "page": max(0, int(ext_page)),
+                                })
                     except Exception:
                         pass
                     ln = ln.next
+                    ln_idx += 1
 
                 if extracted_links:
                     page_links[p_idx] = extracted_links
@@ -678,6 +738,27 @@ def _restore_pdf_structure(pdf_path: Path, snapshot: Optional[Dict[str, Any]]) -
                                     })
                                     if len(page.annot_xrefs()) > before_cnt:
                                         restored_links += 1
+                                elif lnk.get("kind") == "EXT_FILE":
+                                    import core_pdf_link_fix
+
+                                    rel_file = str(lnk.get("file") or "").strip()
+                                    if not _is_safe_rel_external_file(rel_file):
+                                        continue
+                                    use_gotor = str(lnk.get("action") or "") == "GoToR"
+                                    ext_page = max(0, int(lnk.get("page") or 0))
+                                    page.insert_link({
+                                        "kind": fitz.LINK_URI,
+                                        "from": scaled_from,
+                                        "uri": "http://placeholder.invalid",
+                                    })
+                                    annots_after = page.annot_xrefs()
+                                    if len(annots_after) > before_cnt:
+                                        new_xref = annots_after[-1][0]
+                                        _, act_dict = core_pdf_link_fix._build_pdf_action_dict(
+                                            rel_file, use_gotor, ext_page
+                                        )
+                                        doc.xref_set_key(new_xref, "A", act_dict)
+                                        restored_links += 1
                             except Exception:
                                 continue
 
@@ -704,7 +785,7 @@ def _restore_pdf_structure(pdf_path: Path, snapshot: Optional[Dict[str, Any]]) -
 
 def _validate_step_sequence(step_list: Sequence[str], inputs: Sequence[Path]) -> str:
     """在执行重型步骤前预检明显断链或倒置的步骤组合（如 pdf2img 后漏选 img2pdf、word2pdf 后再接 wordformat）。"""
-    pdf_downstream = {"unlock", "pdfclean", "rmblank", "pdfmerge", "watermark", "ocr", "compress", "sanitize"}
+    pdf_downstream = {"unlock", "pdflinkfix", "pdfclean", "rmblank", "pdfmerge", "watermark", "ocr", "compress", "sanitize"}
     has_pdf_input = any(p.suffix.lower() == ".pdf" for p in inputs)
     has_office_input = any(p.suffix.lower() in {".doc", ".docx", ".xls", ".xlsx"} for p in inputs)
     has_word_in_flow = any(p.suffix.lower() in {".doc", ".docx"} for p in inputs)
@@ -836,6 +917,11 @@ def _validate_pipeline_options(step_list: Sequence[str], opts: Dict[str, Any]) -
         if not (math.isfinite(cs_f) and cs_f > 0):
             raise ValueError("流水线压缩目标体积必须大于 0")
 
+    if "pdflinkfix" in step_list:
+        import core_pdf_link_fix
+        raw_lf = opts.get("linkfix_folder")
+        core_pdf_link_fix._normalize_target_folder("商品图片" if raw_lf is None else str(raw_lf))
+
     if "sanitize" in step_list:
         any_san = (
             _opt_bool(opts, "san_clear_meta", True)
@@ -879,7 +965,12 @@ def _resolve_word_format_config(opts: Dict[str, Any]) -> Dict[str, Any]:
     return wf_cfg
 
 
-def _run_step_on_file(step_id: str, file_path: Path, opts: Dict[str, Any]) -> Tuple[Path, bool]:
+def _run_step_on_file(
+    step_id: str,
+    file_path: Path,
+    opts: Dict[str, Any],
+    orig_path: Optional[Path] = None,
+) -> Tuple[Path, bool]:
     """在隔离工作目录内对单个文件执行指定步骤，返回 (新文件/目录路径, 是否实际执行)。"""
     if file_path.is_dir():
         bridge.update_terminal(
@@ -911,6 +1002,20 @@ def _run_step_on_file(step_id: str, file_path: Path, opts: Dict[str, Any]) -> Tu
         if not isinstance(wf_cfg, dict):
             wf_cfg = _resolve_word_format_config(opts)
         res = core_word_format.run_word_format(str(file_path), wf_cfg)
+    elif step_id == "pdflinkfix":
+        import core_pdf_link_fix
+        raw_lf = opts.get("linkfix_folder")
+        lf_folder = "商品图片" if raw_lf is None else str(raw_lf)
+        res = core_pdf_link_fix.run_pdf_link_fix(
+            str(file_path),
+            target_folder=lf_folder,
+            recursive=False,
+            in_place_backup=False,
+            pdf_use_gotor=_opt_bool(opts, "linkfix_gotor", True),
+            auto_relocate=_opt_bool(opts, "linkfix_relocate", True),
+            export_report=False,
+            search_base_dir=str(orig_path.parent) if orig_path is not None else "",
+        )
     elif step_id == "pdf2img":
         import core_pdf2img
         res = core_pdf2img.run_pdf2img(
@@ -1050,6 +1155,7 @@ def run_pipeline(
             exclude_merge_stem=exclude_merge_stem,
             exclude_formatted=("wordformat" in step_list),
             exclude_sanitized=("sanitize" in step_list),
+            exclude_linkfixed=("pdflinkfix" in step_list),
         )
         if not inputs:
             return {"status": "error", "msg": "未找到可处理的 PDF / Office / 图片文件"}
@@ -1328,7 +1434,7 @@ def run_pipeline(
                                             )
                                 with bridge.progress_scope(item_idx / n_items, (item_idx + 1) / n_items):
                                     try:
-                                        new_wk, did_run = _run_step_on_file(step_id, wk, run_opts)
+                                        new_wk, did_run = _run_step_on_file(step_id, wk, run_opts, orig_path=orig)
                                     except RuntimeError as step_err:
                                         err_txt = str(step_err).replace(str(wk), orig.name).replace(wk.name, orig.name)
                                         if orig.name not in err_txt:
@@ -1374,6 +1480,10 @@ def run_pipeline(
             out_dir = new_output_directory(out_parent / "流水线产出")
             for orig_ref, final_wk, exact_name, _meta in current_files:
                 _publish_pipeline_item(final_wk, out_dir, orig_ref, exact_name, single_mode=False)
+            if "pdflinkfix" in step_list:
+                bridge.update_terminal(
+                    f"  └─ [提示] 多文件流水线产物位于「{out_dir.name}」子目录，如需相对路径外链立即生效，请将成品 PDF 移回与附件文件夹同级目录"
+                )
             bridge.update_terminal(f"[√] 流水线全部完成，共输出 {len(current_files)} 项产物 -> {out_dir.name}")
             return {
                 "status": "success",

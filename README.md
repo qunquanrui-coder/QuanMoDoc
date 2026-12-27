@@ -5,16 +5,16 @@
   <p><strong>面向 Windows 办公场景的本地桌面文档处理工坊</strong>（原名「泉泉的百宝箱」）</p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-v2.6.1-0ea5e9?style=flat-square" alt="Version v2.6.1" />
+    <img src="https://img.shields.io/badge/Version-v2.6.2-0ea5e9?style=flat-square" alt="Version v2.6.2" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-14b8a6?style=flat-square" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Python-3.10%2B-3b82f6?style=flat-square" alt="Python 3.10+" />
     <img src="https://img.shields.io/badge/OCR-PP--OCRv5%2Fv6%20多进程%20%2B%20Tesseract-10b981?style=flat-square" alt="PP-OCRv5/v6 Multiprocess + Tesseract" />
-    <img src="https://img.shields.io/badge/Tests-128%20Passed-22c55e?style=flat-square" alt="128 Tests Passed" />
+    <img src="https://img.shields.io/badge/Tests-137%20Passed-22c55e?style=flat-square" alt="137 Tests Passed" />
     <img src="https://img.shields.io/badge/Privacy-100%25%20本地离线-6366f1?style=flat-square" alt="100% Offline" />
   </p>
 
   <p>
-    集成 <strong>标书防废标体检脱敏、交付级 Word 排版、PDF、Word、Excel、多进程 AI OCR、图像处理、水印装订与自动化流水线</strong> 共 <strong>20 项工具 + 1 套自动化流水线</strong>。<br />
+    集成 <strong>标书防废标体检脱敏、交付级 Word 排版、PDF 外链相对化修复、PDF、Word、Excel、多进程 AI OCR、图像处理、水印装订与自动化流水线</strong> 共 <strong>21 项工具 + 1 套自动化流水线</strong>。<br />
     全流程本地离线运行，零云端上传，内置跨机器免解锁启动防护、Office/WPS 双引擎兼容、可视化缩略图选页与防覆盖安全输出，专为招投标、政企、财务、法务及内网办公环境打造。
   </p>
 </div>
@@ -63,15 +63,15 @@
 
 ---
 
-## 20 项办公工具 + 自动化流水线全览
+## 21 项办公工具 + 自动化流水线全览
 
 ### 自动化编排（1 项）
 
 | 工具 | 支持格式 | 核心能力 |
 | :--- | :--- | :--- |
-| **自动化流水线** | `.pdf` / `.doc` / `.docx` / `.xls` / `.xlsx` / 图片（多文件队列 / 文件夹） | 一键串联 Word 排版规整、解密、Office 转 PDF（批复用单一 COM 实例提速）、清空白、PDF 转图片、图片合成 PDF（自动保留原书签与页内跳转链接）、去黑边、合并、页码/水印（支持跳过前 N 页与面板同步）、AI OCR、瘦身与标书脱敏清理；隔离临时区运行、原文件零污染 |
+| **自动化流水线** | `.pdf` / `.doc` / `.docx` / `.xls` / `.xlsx` / 图片（多文件队列 / 文件夹） | 一键串联 Word 排版规整、解密、Office 转 PDF（批复用单一 COM 实例提速）、PDF 外链相对化修复、清空白、PDF 转图片、图片合成 PDF（自动保留原书签与页内跳转链接）、去黑边、合并、页码/水印（支持跳过前 N 页与面板同步）、AI OCR、瘦身与标书脱敏清理；隔离临时区运行、原文件零污染 |
 
-### 文档处理（13 项）
+### 文档处理（14 项）
 
 | 工具 | 支持格式 | 核心能力 |
 | :--- | :--- | :--- |
@@ -79,6 +79,7 @@
 | **Word 排版规整** | `.docx` / `.doc`（单文件 / 文件夹） | 交付级批量规整：自动读取本机系统字体下拉自由选字（支持一键批量应用与个人方案保存）、H1–H6 多级标题、正文、表格跨页重复表头/防断行/版心自适应、行内插图等比居中、动态页眉页码（首页跳过）与可选 COM 刷新目录 |
 | **PDF 合并与整理** | `.pdf`（多文件队列 / 跨目录 / 文件夹） | 支持 **HTML5 真拖拽排序、一键自然排序与实时页数/体积预估**，自动生成并安全保留目录书签层级，支持统一旋转与 **双面装订偶数页自动补白** |
 | **PDF 水印与页码** | `.pdf`（单文件 / 文件夹） | 标书快捷预设、中文斜角文字/PNG 印章（居中/平铺/四角定位/底层模式）与自动页码装订，支持 **跳过前 N 页（封面/目录）** 及精准旋转页适配 |
+| **PDF 外链修复** | `.pdf`（单文件 / 文件夹 / 递归） | 将绑死本机盘符的外部超链接（商品图片/附件/关联 PDF）一键转为 **跨电脑通用相对路径**（PDF 1.7 中文 UTF-16BE `/UF`），支持 PDF `/GoToR` 站内跳转保页码、子目录智能重定位、前置扫描预览与 Excel 断链体检报告，严格保护网页链接/页内跳转并拦截高危可执行程序 |
 | **PDF 提取 Word** | `.pdf`（单文件 / 文件夹） | 支持「可编辑排版还原」与「纯图防串行高保真」双模式，自由设定 DPI |
 | **空白页智能清理** | `.doc` / `.docx` / `.pdf`（支持递归） | 支持 **PDF 缩略图预览勾选删除** 与可选 **扫描件空白背面检测**，Word 热点短路加速，保守保护分节符/含对象页并自动创建 `.blankbak` 备份 |
 | **扫描件去黑边** | `.pdf`（单文件 / 文件夹） | OpenCV 灰度轮廓分析精准去黑边，完整兼容旋转页面，边界不确定时自动保留原页 |
@@ -137,7 +138,7 @@ python main.py
 
 ### 运行自动化回归测试
 
-项目内置 **128 项自动化单元测试**（位于 `tests/` 目录），全面覆盖标书防废标体检与纯本地脱敏（含电子公章保护与脚注修订清理）、交付级 Word 表格/插图/页眉页码规整与系统字体枚举、Office/WPS COM 回退、按 MB 分卷拆分、PDF 差异比对与双面装订补白、跨机器 MOTW 解锁与打包配置、WebView2 拖拽直连与文件过滤器、PP-OCRv5/v6 多进程并发/纠偏识别、自动化流水线跨转图无损保留书签与页内链接、缩略图预览与空白页可视删除、输出防覆盖保护及前后端契约校验：
+项目内置 **137 项自动化单元测试**（位于 `tests/` 目录），全面覆盖 PDF 外链相对化修复与断链体检（含网页/内链/高危可执行拦截、UTF-16BE `/UF` 编码、GoToR 页码跳转与子目录智能重定位）、标书防废标体检与纯本地脱敏（含电子公章保护与脚注修订清理）、交付级 Word 表格/插图/页眉页码规整与系统字体枚举、Office/WPS COM 回退、按 MB 分卷拆分、PDF 差异比对与双面装订补白、跨机器 MOTW 解锁与打包配置、WebView2 拖拽直连与文件过滤器、PP-OCRv5/v6 多进程并发/纠偏识别、自动化流水线跨转图无损保留书签与页内链接、缩略图预览与空白页可视删除、输出防覆盖保护及前后端契约校验：
 
 ```bash
 python -m unittest discover -s tests -p "test_*.py" -v
@@ -173,7 +174,7 @@ nmdgjh/
 ├─ Ghostscript/            # 内置 Ghostscript 运行时
 ├─ poppler_bin/            # 内置 Poppler 运行时
 ├─ runtime/                # 内置 Tesseract 及中英文语言包（支持 rapidocr_models/ 外置模型）
-├─ tests/                  # 128 项自动化回归测试套件
+├─ tests/                  # 137 项自动化回归测试套件
 ├─ web/                    # 本地桌面前端（Obsidian Aurora Glass 界面与交互）
 ├─ main.py                 # pywebview 桌面入口、freeze_support、MOTW 解锁与拖拽绑定
 ├─ app_api.py              # API 路由、模块按需懒加载、全局/COM 锁、缩略图与环境自检
@@ -181,7 +182,7 @@ nmdgjh/
 ├─ com_office.py           # Microsoft Office → WPS Office COM 统一调度与安全打开层
 ├─ safe_output.py          # 非覆盖式原子输出与独立目录辅助层
 ├─ build_modern.py         # PyInstaller Windows 一键打包脚本（含 .NET 配置与产物校验）
-├─ core_*.py               # 21 个独立业务与自动化流水线核心模块
+├─ core_*.py               # 22 个独立业务与自动化流水线核心模块
 ├─ quanmodoc_icon.ico      # 泉墨工坊多分辨率高清应用图标
 ├─ requirements.txt        # Python 依赖清单
 ├─ CHANGELOG.md            # 版本更新日志

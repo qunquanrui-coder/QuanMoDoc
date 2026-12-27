@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <title>泉墨工坊 · QuanMoDoc</title>
   <link rel="icon" type="image/png" href="assets/logo.png">
-  <link rel="stylesheet" href="style.css?v=21">
+  <link rel="stylesheet" href="style.css?v=22">
 </head>
 <body>
   <div class="toast-container" id="toast-container"></div>
@@ -29,7 +29,7 @@
       <div class="cmd-palette-list" id="cmd-palette-list"></div>
       <div class="cmd-palette-foot">
         <span>↑↓ 选择 · Enter 直达 · 点击 ★ 收藏常用工具</span>
-        <span>泉墨工坊 v2.6.1</span>
+        <span>泉墨工坊 v2.6.2</span>
       </div>
     </div>
   </div>
@@ -62,7 +62,7 @@
           <div class="brand-text">
             <div class="brand-title-row">
               <h2>泉墨工坊</h2>
-              <span class="version-pill" id="app-version">v2.6.1</span>
+              <span class="version-pill" id="app-version">v2.6.2</span>
             </div>
             <div class="brand-sub">QuanMoDoc · 本地文档工坊</div>
           </div>
@@ -75,7 +75,7 @@
             <span class="dot"></span>
             <span id="sys-status-text">本地引擎已就绪</span>
           </span>
-          <span id="sys-status-count">21 工具</span>
+          <span id="sys-status-count">22 工具</span>
         </div>
       </div>
 
@@ -104,7 +104,7 @@
 
         <div class="nav-group" data-group="doc">
           <span>文档处理</span>
-          <span class="nav-group-count">13</span>
+          <span class="nav-group-count">14</span>
         </div>
         <a href="#" class="nav-item" title="标书防废标体检" data-group="doc" data-view="tender" data-keywords="标书 体检 合规 废标 串标 黑名单 脱敏 元数据 批注 修订 占位符 tender sanitize" onclick="switchView('tender', this); return false;">
           <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><polyline points="9 12 11 14 15 10"></polyline></svg></span>
@@ -127,6 +127,12 @@
         <a href="#" class="nav-item" title="PDF 水印与页码" data-group="doc" data-view="pdfwm" data-keywords="pdf 水印 页码 页脚 印章 装订 watermark" onclick="switchView('pdfwm', this); return false;">
           <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"></path></svg></span>
           <span class="nav-label">PDF 水印与页码</span>
+          <span class="nav-pill-tag">NEW</span>
+          <span class="nav-running-dot"></span>
+        </a>
+        <a href="#" class="nav-item" title="PDF 外链修复" data-group="doc" data-view="pdflinkfix" data-keywords="pdf 超链接 外链 相对路径 商品图片 断链 跳转 修复 gotor pdflinkfix link" onclick="switchView('pdflinkfix', this); return false;">
+          <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg></span>
+          <span class="nav-label">PDF 外链修复</span>
           <span class="nav-pill-tag">NEW</span>
           <span class="nav-running-dot"></span>
         </a>
@@ -259,8 +265,8 @@
           <div class="dashboard-grid">
             <div class="hero-panel">
               <div>
-                <div class="panel-kicker" id="hero-version-kicker">QUANMODOC WORKBENCH · v2.6.1</div>
-                <h3>20 项本地文档引擎 + 自动化流水线已就绪</h3>
+                <div class="panel-kicker" id="hero-version-kicker">QUANMODOC WORKBENCH · v2.6.2</div>
+                <h3>21 项本地文档引擎 + 自动化流水线已就绪</h3>
                 <p>专为标书与政企文档打造：内置标书防废标体检脱敏、交付级 Word 排版规整、PDF 按卷拆分/水印/合并、PP-OCRv5/v6 多进程 AI 识别与一键合规流水线。</p>
               </div>
               <div class="hero-badges">
@@ -272,8 +278,8 @@
             </div>
             <div class="metric-card metric-violet">
               <span>文档处理</span>
-              <strong>13</strong>
-              <small>体检 / 排版 / 合并 / 水印 / 瘦身</small>
+              <strong>14</strong>
+              <small>体检 / 排版 / 外链 / 水印 / 瘦身</small>
             </div>
             <div class="metric-card metric-cyan">
               <span>转换与 AI 识别</span>
@@ -1715,6 +1721,77 @@
           </div>
         </div>
 
+        <!-- NEW: PDF 外链相对路径修复 -->
+        <div id="view-pdflinkfix" class="tool-view">
+          <div class="glass-card">
+            <div class="tool-tip">
+              <span class="tool-tip-dot"></span>
+              <span>将 PDF 中绑死本机盘符的绝对路径外链（商品图片、产品附件、关联 PDF 等）一键转为<strong>跨电脑通用相对路径</strong>（PDF 1.7 中文 UTF-16BE <code>/UF</code>），严格保护 <code>http/https</code> 网页链接与页内书签跳转，自动拦截高危可执行脚本，并支持子目录智能重定位与断链体检。</span>
+            </div>
+            <div class="form-grid">
+              <div class="dropzone-picker">
+                <div class="input-group">
+                  <label>目标 PDF</label>
+                  <div class="field-with-clear">
+                    <input type="text" id="pdflinkfix-path" readonly placeholder="选择单个 PDF 文件或包含 PDF 的文件夹（支持直接拖拽）">
+                    <button type="button" class="clear-input-btn" title="清空" onclick="clearField('pdflinkfix-path')">×</button>
+                  </div>
+                  <button type="button" class="btn-secondary" onclick="selectFile('pdflinkfix-path', 'pdf')">选文件</button>
+                  <button type="button" class="btn-secondary" onclick="selectFolder('pdflinkfix-path')">选文件夹</button>
+                  <button type="button" class="btn-secondary" onclick="scanPdfLinksPreview(this)">扫描预览链接</button>
+                </div>
+                <div class="path-meta" id="meta-pdflinkfix-path"></div>
+              </div>
+
+              <div class="input-group">
+                <label>相对目录</label>
+                <input type="text" id="pdflinkfix-folder" value="商品图片" placeholder="例如 商品图片、附件/图片；留空则相对 PDF 同级目录" style="max-width:280px">
+                <span class="wm-preset-chips">
+                  <button type="button" class="wm-preset-chip" onclick="setPdfLinkFixFolder('商品图片')">商品图片</button>
+                  <button type="button" class="wm-preset-chip" onclick="setPdfLinkFixFolder('附件')">附件</button>
+                  <button type="button" class="wm-preset-chip" onclick="setPdfLinkFixFolder('资质文件')">资质文件</button>
+                  <button type="button" class="wm-preset-chip" onclick="setPdfLinkFixFolder('')">留空(同级目录)</button>
+                </span>
+              </div>
+
+              <div class="checkbox-row">
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="pdflinkfix-relocate" checked>
+                  <span>子目录同名文件智能重定位（自动防断链）</span>
+                </label>
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="pdflinkfix-gotor" checked>
+                  <span>PDF 外链改用 GoToR 站内跳转（免安全弹窗并保留页码）</span>
+                </label>
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="pdflinkfix-rec">
+                  <span>递归扫描子文件夹</span>
+                </label>
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="pdflinkfix-inplace">
+                  <span>覆盖原文件名（仅对有修改的 PDF 备份原版至「原版PDF备份」）</span>
+                </label>
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="pdflinkfix-report">
+                  <span>导出着色 Excel 链接体检报告</span>
+                </label>
+              </div>
+
+              <div class="tender-report-box" id="pdflinkfix-report-box">
+                <div class="tender-report-head">
+                  <div class="tender-stat-pills" id="pdflinkfix-stat-pills"></div>
+                  <button type="button" class="queue-mini-btn" onclick="closePdfLinkFixReport()">收起链接明细</button>
+                </div>
+                <div class="tender-report-list" id="pdflinkfix-report-list"></div>
+              </div>
+            </div>
+            <div class="action-bar">
+              <span class="action-bar-note">默认同目录另存 *_已修链接.pdf 使相对路径立即生效，原文件零改动</span>
+              <button type="button" class="btn-primary" onclick="execTask('pdflinkfix', this)">一键修复 PDF 外链</button>
+            </div>
+          </div>
+        </div>
+
         <!-- NEW: 自动化一键流水线 -->
         <div id="view-pipeline" class="tool-view">
           <div class="glass-card">
@@ -1761,6 +1838,7 @@
                 <button type="button" class="pipeline-step-chip" data-step="unlock" onclick="togglePipelineStep('unlock')">PDF 权限解密</button>
                 <button type="button" class="pipeline-step-chip" data-step="wordformat" onclick="togglePipelineStep('wordformat')">Word 排版规整</button>
                 <button type="button" class="pipeline-step-chip active" data-step="word2pdf" onclick="togglePipelineStep('word2pdf')">Office 转 PDF</button>
+                <button type="button" class="pipeline-step-chip" data-step="pdflinkfix" onclick="togglePipelineStep('pdflinkfix')">PDF 外链修复</button>
                 <button type="button" class="pipeline-step-chip" data-step="rmblank" onclick="togglePipelineStep('rmblank')">空白页智能清理</button>
                 <button type="button" class="pipeline-step-chip active" data-step="pdf2img" onclick="togglePipelineStep('pdf2img')">PDF 转图片</button>
                 <button type="button" class="pipeline-step-chip active" data-step="img2pdf" onclick="togglePipelineStep('img2pdf')">图片合成 PDF</button>
@@ -1801,6 +1879,11 @@
                   <option value="custom">同步「Word 排版规整」面板当前配置（推荐）</option>
                 </select>
                 <span class="inline-hint" id="pipe-wfmt-custom-hint">可在「Word 排版规整」页面自由下拉选字体或保存多个自定义方案后在此切换</span>
+              </div>
+              <div class="input-group" id="pipe-pdflinkfix-opts" style="display:none">
+                <label>外链目录</label>
+                <input type="text" id="pipe-linkfix-folder" value="商品图片" placeholder="目标相对目录（留空则相对 PDF 同级）" style="width:180px;min-width:140px;flex:0 0 auto">
+                <span class="inline-hint">将本机绝对路径外链转为相对路径（自动启用子目录重定位、PDF GoToR 与网页链接保护）</span>
               </div>
               <div class="input-group" id="pipe-p2i-opts">
                 <label>转图参数</label>
@@ -1847,6 +1930,7 @@
             <option value="wfmt">→ Word 排版规整</option>
             <option value="pdfmerge">→ PDF 合并与整理</option>
             <option value="pdfwm">→ PDF 水印与页码</option>
+            <option value="pdflinkfix">→ PDF 外链修复</option>
             <option value="ocrextract">→ 通用 OCR 文字提取</option>
             <option value="comp">→ 文档极限瘦身</option>
             <option value="rmblank">→ 空白页智能清理</option>
@@ -1891,6 +1975,6 @@
     </main>
   </div>
 
-  <script src="script.js?v=21"></script>
+  <script src="script.js?v=22"></script>
 </body>
 </html>

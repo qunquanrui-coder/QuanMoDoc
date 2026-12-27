@@ -24,7 +24,7 @@ import bridge
 _logger = logging.getLogger("app_api")
 _ORIGINAL_POPEN = subprocess.Popen
 
-APP_VERSION = "2.6.1"
+APP_VERSION = "2.6.2"
 
 # 按接口名延迟加载对应核心模块，避免应用启动时一次性导入全部重型库
 LAZY_MODULE_MAP = {
@@ -54,6 +54,8 @@ LAZY_MODULE_MAP = {
     "run_pdf_replace": "core_pdf_replace",
     "run_pdf_merge": "core_pdf_merge",
     "run_pdf_watermark": "core_pdf_watermark",
+    "scan_pdf_links": "core_pdf_link_fix",
+    "run_pdf_link_fix": "core_pdf_link_fix",
     "run_pipeline": "core_pipeline",
 }
 
@@ -859,6 +861,7 @@ COM_TASKS = {
 
 EXCLUSIVE_TASKS = {
     "preview_pdf_blank_pages",
+    "scan_pdf_links",
 }
 
 RAW_RETURN_TASKS = {

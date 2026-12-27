@@ -2982,6 +2982,25 @@ button.tender-pill {
   color: var(--accent);
 }
 
+.pdflinkfix-path-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  line-height: 1.4;
+  word-break: break-all;
+}
+
+.pdflinkfix-path-old {
+  color: var(--muted);
+}
+
+.pdflinkfix-path-new {
+  color: var(--accent);
+  font-weight: 600;
+}
+
 /* ==================== Responsive ==================== */
 @media (max-width: 1120px) {
   .sidebar { width: 240px; }

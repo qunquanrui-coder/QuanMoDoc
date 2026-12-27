@@ -915,8 +915,8 @@ class V260FeaturesTests(unittest.TestCase):
             import app_api
             import build_modern
 
-            self.assertEqual(build_modern.APP_VERSION, "2.6.1")
-            self.assertEqual(app_api.APP_VERSION, "2.6.1")
+            self.assertEqual(build_modern.APP_VERSION, "2.6.2")
+            self.assertEqual(app_api.APP_VERSION, "2.6.2")
             self.assertIn("run_tender_check", app_api.LAZY_MODULE_MAP)
             self.assertIn("run_tender_sanitize", app_api.LAZY_MODULE_MAP)
             build_src = Path(build_modern.__file__).read_text(encoding="utf-8")
@@ -962,8 +962,9 @@ class V260FeaturesTests(unittest.TestCase):
         # 确认已彻底移除强硬固定模板卡片与旧 datalist，改为真 <select> 字体下拉框与自定义方案栏
         self.assertNotIn("wfmt-preset-grid", html)
         self.assertNotIn('id="wfmt-cn-fonts"', html)
-        self.assertIn("v2.6.1", html)
+        self.assertIn("v2.6.2", html)
         self.assertNotIn("QUANMODOC WORKBENCH · v2.6.0", html)
+        self.assertNotIn("QUANMODOC WORKBENCH · v2.6.1", html)
         self.assertIn('<select id="wfmt-batch-cn"', html)
         self.assertIn('<select id="wfmt-batch-en"', html)
         self.assertIn('<select id="wfmt-body-cn"', html)
