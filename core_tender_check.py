@@ -156,7 +156,22 @@ def _natural_key(name: str):
 
 
 def _clean_excel_text(text: Any) -> str:
-    return _XML_ILLEGAL_CHAR_RE.sub("", str(text or ""))
+    cleaned = _XML_ILLEGAL_CHAR_RE.sub("", str(text or ""))
+    if len(cleaned) > 32700:
+        cleaned = cleaned[:32680] + "...[已截断]"
+    return cleaned
+
+
+def _mark_safe_excel_text_cell(cell) -> None:
+    """防止 Excel 将文档原文中的 =/+/-/@ 开头字符串解析为公式或注入执行。"""
+    val = cell.value
+    if isinstance(val, str):
+        cell.data_type = "s"
+        if val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+            try:
+                cell.quotePrefix = True
+            except Exception:
+                pass
 
 
 def _parse_bool(val: Any, default: bool) -> bool:
@@ -309,70 +324,107 @@ def _iter_txbx_contents_no_fallback(root) -> Iterable[Any]:
 def _iter_docx_text_blocks(doc) -> Iterable[Tuple[str, str]]:
     """
     遍历 .docx 全部可读文本块，返回 (位置标签, 文本)：
-    涵盖正文段落、表格单元格（合并单元格去重）、文本框(去 mc:Fallback 重复)与现有页眉/页脚（含其内表格与文本框）。
+    涵盖正文段落（含块级 <w:sdt> 封面/控件段落）、表格单元格（直读 <w:tr>/<w:tc> 避免孤儿 <w:vMerge/> 崩溃且合并单元格去重）、
+    文本框(去 mc:Fallback 重复)与现有页眉/页脚（含其内表格、内容控件与文本框）。
     """
-    # 1) 正文段落
-    for idx, para in enumerate(doc.paragraphs, 1):
-        txt = _extract_para_text_from_el(para._element).strip()
-        if txt:
-            yield f"正文第 {idx} 段", txt
+    p_tag = qn("w:p")
+    tbl_tag = qn("w:tbl")
+    tr_tag = qn("w:tr")
+    tc_tag = qn("w:tc")
+    sdt_tag = qn("w:sdt")
+    sdt_content_tag = qn("w:sdtContent")
+    body_el = doc.element.body
 
-    # 2) 正文表格（递归 + 合并单元格去重）
-    def _walk_tables(tables, prefix: str):
-        for t_idx, tbl in enumerate(tables, 1):
-            seen_tc = set()
-            for r_idx, row in enumerate(tbl.rows, 1):
-                for c_idx, cell in enumerate(row.cells, 1):
-                    tc = cell._tc
-                    if tc in seen_tc:
-                        continue
-                    seen_tc.add(tc)
-                    cell_texts = []
-                    for cp in cell.paragraphs:
-                        ct = _extract_para_text_from_el(cp._element).strip()
-                        if ct:
-                            cell_texts.append(ct)
-                    if cell_texts:
-                        yield f"{prefix}表{t_idx} R{r_idx}C{c_idx}", " ".join(cell_texts)
-                    if cell.tables:
-                        yield from _walk_tables(cell.tables, f"{prefix}表{t_idx}-")
+    para_idx = 0
+    top_tbl_idx = 0
 
-    if doc.tables:
-        yield from _walk_tables(doc.tables, "")
+    def _walk_table_el(tbl_el, t_label: str):
+        seen_tc: Set[Any] = set()
+        for r_idx, tr in enumerate(tbl_el.findall(tr_tag), 1):
+            for c_idx, tc in enumerate(tr.findall(tc_tag), 1):
+                if tc in seen_tc:
+                    continue
+                seen_tc.add(tc)
+                cell_texts: List[str] = []
+                nested_tbls: List[Any] = []
+
+                def _collect_cell_children(container, depth: int = 0):
+                    if depth > 12:
+                        return
+                    for ch in list(container):
+                        tag = ch.tag
+                        if tag == p_tag:
+                            ct = _extract_para_text_from_el(ch).strip()
+                            if ct:
+                                cell_texts.append(ct)
+                        elif tag == tbl_tag:
+                            nested_tbls.append(ch)
+                        elif tag == sdt_tag:
+                            sc = ch.find(sdt_content_tag)
+                            if sc is not None:
+                                _collect_cell_children(sc, depth + 1)
+
+                _collect_cell_children(tc)
+                if cell_texts:
+                    yield f"{t_label} R{r_idx}C{c_idx}", " ".join(cell_texts)
+                for sub_i, sub_tbl in enumerate(nested_tbls, 1):
+                    yield from _walk_table_el(sub_tbl, f"{t_label}-表{sub_i}")
+
+    def _walk_body_blocks(container, depth: int = 0):
+        nonlocal para_idx, top_tbl_idx
+        if container is None or depth > 12:
+            return
+        for ch in list(container):
+            tag = ch.tag
+            if tag == p_tag:
+                para_idx += 1
+                txt = _extract_para_text_from_el(ch).strip()
+                if txt:
+                    yield f"正文第 {para_idx} 段", txt
+            elif tag == tbl_tag:
+                top_tbl_idx += 1
+                yield from _walk_table_el(ch, f"表{top_tbl_idx}")
+            elif tag == sdt_tag:
+                sc = ch.find(sdt_content_tag)
+                if sc is not None:
+                    yield from _walk_body_blocks(sc, depth + 1)
+
+    # 1) & 2) 正文段落、块级内容控件 <w:sdt> 与表格（含嵌套表格）
+    if body_el is not None:
+        yield from _walk_body_blocks(body_el)
 
     # 3) 正文文本框 (跳过 mc:Fallback 避免重复报告)
-    body_el = doc.element.body
     if body_el is not None:
         for tb_idx, txbx in enumerate(_iter_txbx_contents_no_fallback(body_el), 1):
             tb_parts = []
-            for p_el in txbx.findall(f".//{qn('w:p')}"):
+            for p_el in txbx.findall(f".//{p_tag}"):
                 pt = _extract_para_text_from_el(p_el).strip()
                 if pt:
                     tb_parts.append(pt)
             if tb_parts:
                 yield f"文本框 #{tb_idx}", " ".join(tb_parts)
 
-    # 4) 仅扫描现有页眉/页脚（不触发空白页眉/页脚部件创建）
+    # 4) 仅扫描现有页眉/页脚（含块级 <w:sdt>、表格与文本框，不触发空白页眉/页脚部件创建）
     for hf_label, hf_el in _iter_existing_hf_elements(doc):
-        hf_parts = []
-        for p_el in hf_el.findall(qn("w:p")):
+        hf_parts: List[str] = []
+        seen_hf_p: Set[Any] = set()
+        for p_el in hf_el.iter(p_tag):
+            if p_el in seen_hf_p:
+                continue
+            seen_hf_p.add(p_el)
+            # 跳过 mc:Fallback 内的重复段落
+            anc = p_el.getparent()
+            in_fallback = False
+            while anc is not None and anc is not hf_el:
+                if anc.tag == _MC_FALLBACK_TAG:
+                    in_fallback = True
+                    break
+                anc = anc.getparent()
+            if in_fallback:
+                continue
             t = _extract_para_text_from_el(p_el).strip()
             if t:
                 hf_parts.append(t)
-        seen_tc = set()
-        for tc in hf_el.findall(f".//{qn('w:tc')}"):
-            if tc in seen_tc:
-                continue
-            seen_tc.add(tc)
-            for p_el in tc.findall(qn("w:p")):
-                t = _extract_para_text_from_el(p_el).strip()
-                if t:
-                    hf_parts.append(t)
-        for txbx in _iter_txbx_contents_no_fallback(hf_el):
-            for p_el in txbx.findall(f".//{qn('w:p')}"):
-                t = _extract_para_text_from_el(p_el).strip()
-                if t:
-                    hf_parts.append(t)
         if hf_parts:
             yield hf_label, " ".join(hf_parts)
 
@@ -483,7 +535,9 @@ def _check_docx_file(path: Path, cfg: Dict[str, Any]) -> Tuple[List[Dict[str, An
     blacklist = cfg["blacklist_terms"]
     if blacklist:
         bl_patterns = [(term, re.compile(re.escape(term), re.IGNORECASE)) for term in blacklist]
-        for loc, txt in all_blocks:
+        for b_idx, (loc, txt) in enumerate(all_blocks):
+            if b_idx % 200 == 0 and bridge.is_cancelled():
+                raise InterruptedError("体检任务已由用户中止")
             for term, pat in bl_patterns:
                 m = pat.search(txt)
                 if m:
@@ -511,7 +565,9 @@ def _check_docx_file(path: Path, cfg: Dict[str, Any]) -> Tuple[List[Dict[str, An
 
     # 3) 未填占位符检查（遍历全部模式类别，避免下划线遮蔽同块内的高危待补充/TODO）
     if cfg["check_placeholders"]:
-        for loc, txt in content_blocks:
+        for b_idx, (loc, txt) in enumerate(content_blocks):
+            if b_idx % 200 == 0 and bridge.is_cancelled():
+                raise InterruptedError("体检任务已由用户中止")
             for label, pat in _PLACEHOLDER_PATTERNS:
                 m = pat.search(txt)
                 if m:
@@ -525,6 +581,8 @@ def _check_docx_file(path: Path, cfg: Dict[str, Any]) -> Tuple[List[Dict[str, An
 
     # 4) 未接受修订（含格式修订/单元格修订/脚注尾注）、批注与隐藏文字
     if cfg["check_markup"]:
+        if bridge.is_cancelled():
+            raise InterruptedError("体检任务已由用户中止")
         ins_cnt = 0
         del_cnt = 0
         move_cnt = 0
@@ -624,13 +682,17 @@ def _check_docx_file(path: Path, cfg: Dict[str, Any]) -> Tuple[List[Dict[str, An
                 "执行「一键防串标脱敏清理」清空作者/公司/修改人/协作人员等属性",
             )
 
-    # 6) 嵌入式低清图片预警（按触发去重，避免复用图首个小尺寸遮盖后续被拉大糊图）
+    # 6) 嵌入式低清图片预警（按触发去重、缓存像素尺寸、排除细长分隔条、兼容 90°/270° 旋转图）
     if cfg["check_low_res_images"] and PIL_AVAILABLE:
         min_dpi = cfg["min_dpi"]
         warned_rids: Set[str] = set()
+        img_dim_cache: Dict[str, Tuple[int, int]] = {}
         body_el = doc.element.body
+        xfrm_tag = f".//{{{_A_NS}}}xfrm"
         if body_el is not None:
-            for drawing in body_el.iter(qn("w:drawing")):
+            for d_idx, drawing in enumerate(body_el.iter(qn("w:drawing"))):
+                if d_idx % 20 == 0 and bridge.is_cancelled():
+                    raise InterruptedError("体检任务已由用户中止")
                 ext_el = drawing.find(f".//{{{_WP_NS}}}extent")
                 blip = drawing.find(f".//{{{_A_NS}}}blip")
                 if ext_el is None or blip is None:
@@ -643,14 +705,27 @@ def _check_docx_file(path: Path, cfg: Dict[str, Any]) -> Tuple[List[Dict[str, An
                     cy = int(ext_el.get("cy") or 0)
                     w_in = cx / 914400.0
                     h_in = cy / 914400.0
-                    if w_in < 0.6 and h_in < 0.6:
+                    # 忽略小图标与细长分隔装饰条（宽或高不足 0.25 英寸 ≈ 6.3mm）
+                    if (w_in < 0.6 and h_in < 0.6) or min(w_in, h_in) < 0.25:
                         continue
                     rel = doc.part.rels.get(rid)
                     if rel is None or rel.is_external:
                         continue
-                    blob = rel.target_part.blob
-                    with Image.open(io.BytesIO(blob)) as im:
-                        pw, ph = im.size
+                    dims = img_dim_cache.get(rid)
+                    if dims is None:
+                        blob = rel.target_part.blob
+                        with Image.open(io.BytesIO(blob)) as im:
+                            dims = im.size
+                        img_dim_cache[rid] = dims
+                    pw, ph = dims
+                    xfrm = drawing.find(xfrm_tag)
+                    if xfrm is not None and xfrm.get("rot"):
+                        try:
+                            rot_val = int(xfrm.get("rot") or 0) % 10800000
+                            if abs(rot_val - 5400000) < 900000:
+                                pw, ph = ph, pw
+                        except ValueError:
+                            pass
                     stats["images_checked"] += 1
                     eff_dpi = min(pw / max(w_in, 0.01), ph / max(h_in, 0.01))
                     if eff_dpi < min_dpi:
@@ -692,8 +767,19 @@ def _check_pdf_file(path: Path, cfg: Dict[str, Any]) -> Tuple[List[Dict[str, Any
         total_pages = len(doc)
         stats["blocks_scanned"] = total_pages
         blacklist = cfg["blacklist_terms"]
-        bl_patterns = [(term, re.compile(re.escape(term), re.IGNORECASE)) for term in blacklist]
+        bl_patterns = [
+            (
+                term,
+                re.compile(re.escape(term), re.IGNORECASE),
+                re.compile(re.escape(re.sub(r"\s+", " ", term).strip()), re.IGNORECASE),
+            )
+            for term in blacklist
+        ]
         required = cfg["required_terms"]
+        required_norm = [
+            (term, term.lower(), re.sub(r"\s+", " ", term).strip().lower())
+            for term in required
+        ]
         required_found = {term.lower(): False for term in required}
         review_annot_pages: List[str] = []
         stamp_annot_pages: List[int] = []
@@ -742,23 +828,38 @@ def _check_pdf_file(path: Path, cfg: Dict[str, Any]) -> Tuple[List[Dict[str, Any
             total_text_chars += len(stripped)
 
             if stripped:
+                # 兼容 PDF 折行换行导致的项目名/单位名断行（仅拼接换行符，不合并同行内正常词间空格）
+                tight_txt = re.sub(r"[ \t]*[\r\n]+[ \t]*", "", txt)
+                space_txt = re.sub(r"[ \t]*[\r\n]+[ \t]*", " ", txt)
+
                 # 1) 黑名单
-                for term, pat in bl_patterns:
+                for term, pat, pat_sp in bl_patterns:
                     m = pat.search(txt)
+                    matched_src = txt
+                    if m is None:
+                        m = pat.search(tight_txt)
+                        matched_src = tight_txt
+                    if m is None:
+                        m = pat_sp.search(space_txt)
+                        matched_src = space_txt
                     if m:
                         _add(
                             "高危",
                             "黑名单/旧项目残留",
                             loc,
-                            f"命中禁忌词「{term}」：{_make_snippet(txt, m.start(), m.end())}",
+                            f"命中禁忌词「{term}」：{_make_snippet(matched_src, m.start(), m.end())}",
                             "核实并修改对应页面内容，严防串标/废标",
                         )
                 # 2) 必需项标记
-                if required:
+                if required_norm:
                     low_txt = txt.lower()
-                    for k in list(required_found.keys()):
-                        if not required_found[k] and k in low_txt:
-                            required_found[k] = True
+                    low_tight = tight_txt.lower()
+                    low_space = space_txt.lower()
+                    for _orig, k_low, k_sp in required_norm:
+                        if not required_found[k_low] and (
+                            k_low in low_txt or k_low in low_tight or k_sp in low_space
+                        ):
+                            required_found[k_low] = True
                 # 3) 未填占位符（遍历全部类别，避免签名下划线遮蔽同页待补充/TODO）
                 if cfg["check_placeholders"]:
                     for label, pat in _PLACEHOLDER_PATTERNS:
@@ -807,9 +908,16 @@ def _check_pdf_file(path: Path, cfg: Dict[str, Any]) -> Tuple[List[Dict[str, Any
                         bbox = info.get("bbox")
                         if pw <= 0 or ph <= 0 or not bbox or len(bbox) < 4:
                             continue
-                        w_pt = abs(float(bbox[2]) - float(bbox[0]))
-                        h_pt = abs(float(bbox[3]) - float(bbox[1]))
-                        if w_pt < 45.0 and h_pt < 45.0:
+                        transform = info.get("transform")
+                        if isinstance(transform, (tuple, list)) and len(transform) >= 4:
+                            a, b, c, d = (float(transform[0]), float(transform[1]), float(transform[2]), float(transform[3]))
+                            w_pt = math.hypot(a, b)
+                            h_pt = math.hypot(c, d)
+                        else:
+                            w_pt = abs(float(bbox[2]) - float(bbox[0]))
+                            h_pt = abs(float(bbox[3]) - float(bbox[1]))
+                        # 忽略小图标与细长分隔装饰条（< 18pt ≈ 6.3mm）
+                        if (w_pt < 45.0 and h_pt < 45.0) or min(w_pt, h_pt) < 18.0:
                             continue
                         stats["images_checked"] += 1
                         eff_dpi = min(pw / max(w_pt / 72.0, 0.01), ph / max(h_pt / 72.0, 0.01))
@@ -902,98 +1010,103 @@ def _export_tender_report_xlsx(
         raise ValueError("缺少 openpyxl 依赖，无法导出 Excel 体检报告")
 
     wb = openpyxl.Workbook()
-    ws_sum = wb.active
-    ws_sum.title = "体检汇总"
+    try:
+        ws_sum = wb.active
+        ws_sum.title = "体检汇总"
 
-    hdr_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
-    hdr_font = Font(name="Microsoft YaHei", size=11, bold=True, color="FFFFFF")
-    body_font = Font(name="Microsoft YaHei", size=10, color="1E293B")
-    wrap_top = Alignment(wrap_text=True, vertical="top", horizontal="left")
-    center_mid = Alignment(wrap_text=True, vertical="center", horizontal="center")
+        hdr_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+        hdr_font = Font(name="Microsoft YaHei", size=11, bold=True, color="FFFFFF")
+        body_font = Font(name="Microsoft YaHei", size=10, color="1E293B")
+        wrap_top = Alignment(wrap_text=True, vertical="top", horizontal="left")
+        center_mid = Alignment(wrap_text=True, vertical="center", horizontal="center")
 
-    sev_fills = {
-        "高危": PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid"),
-        "预警": PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid"),
-        "提示": PatternFill(start_color="E0F2FE", end_color="E0F2FE", fill_type="solid"),
-        "通过": PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid"),
-    }
-    sev_fonts = {
-        "高危": Font(name="Microsoft YaHei", size=10, bold=True, color="B91C1C"),
-        "预警": Font(name="Microsoft YaHei", size=10, bold=True, color="B45309"),
-        "提示": Font(name="Microsoft YaHei", size=10, bold=True, color="0369A1"),
-        "通过": Font(name="Microsoft YaHei", size=10, bold=True, color="15803D"),
-    }
+        sev_fills = {
+            "高危": PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid"),
+            "预警": PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid"),
+            "提示": PatternFill(start_color="E0F2FE", end_color="E0F2FE", fill_type="solid"),
+            "通过": PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid"),
+        }
+        sev_fonts = {
+            "高危": Font(name="Microsoft YaHei", size=10, bold=True, color="B91C1C"),
+            "预警": Font(name="Microsoft YaHei", size=10, bold=True, color="B45309"),
+            "提示": Font(name="Microsoft YaHei", size=10, bold=True, color="0369A1"),
+            "通过": Font(name="Microsoft YaHei", size=10, bold=True, color="15803D"),
+        }
 
-    sum_headers = ["文件名", "体检结论", "高危项", "预警项", "提示项", "合计问题"]
-    ws_sum.append(sum_headers)
-    for col_idx in range(1, len(sum_headers) + 1):
-        c = ws_sum.cell(row=1, column=col_idx)
-        c.fill = hdr_fill
-        c.font = hdr_font
-        c.alignment = center_mid
+        sum_headers = ["文件名", "体检结论", "高危项", "预警项", "提示项", "合计问题"]
+        ws_sum.append(sum_headers)
+        for col_idx in range(1, len(sum_headers) + 1):
+            c = ws_sum.cell(row=1, column=col_idx)
+            c.fill = hdr_fill
+            c.font = hdr_font
+            c.alignment = center_mid
 
-    for fs in file_summaries:
-        verdict = "高危" if fs["high"] > 0 else ("预警" if fs["medium"] > 0 else ("提示" if fs["low"] > 0 else "通过"))
-        ws_sum.append([
-            _clean_excel_text(fs["file"]),
-            verdict,
-            fs["high"],
-            fs["medium"],
-            fs["low"],
-            fs["high"] + fs["medium"] + fs["low"],
-        ])
-        r = ws_sum.max_row
-        for c_idx in range(1, 7):
-            cell = ws_sum.cell(row=r, column=c_idx)
-            cell.font = body_font
-            cell.alignment = center_mid if c_idx >= 2 else wrap_top
-        v_cell = ws_sum.cell(row=r, column=2)
-        v_cell.fill = sev_fills[verdict]
-        v_cell.font = sev_fonts[verdict]
-
-    ws_sum.freeze_panes = "A2"
-    for col_letter, width in (("A", 36), ("B", 14), ("C", 12), ("D", 12), ("E", 12), ("F", 12)):
-        ws_sum.column_dimensions[col_letter].width = width
-
-    ws_det = wb.create_sheet(title="风险明细")
-    det_headers = ["序号", "文件名", "风险级别", "检查类别", "定位", "问题详情", "整改建议"]
-    ws_det.append(det_headers)
-    for col_idx in range(1, len(det_headers) + 1):
-        c = ws_det.cell(row=1, column=col_idx)
-        c.fill = hdr_fill
-        c.font = hdr_font
-        c.alignment = center_mid
-
-    if not issues:
-        ws_det.append([1, "全部文档", "通过", "合规预检", "全文", "未发现任何高危、预警或提示项", "可直接进入归档交付"])
-        ws_det.cell(row=2, column=3).fill = sev_fills["通过"]
-        ws_det.cell(row=2, column=3).font = sev_fonts["通过"]
-    else:
-        for idx, it in enumerate(issues, 1):
-            sev = _clean_excel_text(it["severity"])
-            ws_det.append([
-                idx,
-                _clean_excel_text(it["file"]),
-                sev,
-                _clean_excel_text(it["category"]),
-                _clean_excel_text(it["location"]),
-                _clean_excel_text(it["detail"]),
-                _clean_excel_text(it["suggestion"]),
+        for fs in file_summaries:
+            verdict = "高危" if fs["high"] > 0 else ("预警" if fs["medium"] > 0 else ("提示" if fs["low"] > 0 else "通过"))
+            ws_sum.append([
+                _clean_excel_text(fs["file"]),
+                verdict,
+                fs["high"],
+                fs["medium"],
+                fs["low"],
+                fs["high"] + fs["medium"] + fs["low"],
             ])
-            r = ws_det.max_row
-            for c_idx in range(1, 8):
-                cell = ws_det.cell(row=r, column=c_idx)
+            r = ws_sum.max_row
+            for c_idx in range(1, 7):
+                cell = ws_sum.cell(row=r, column=c_idx)
+                _mark_safe_excel_text_cell(cell)
                 cell.font = body_font
-                cell.alignment = center_mid if c_idx in (1, 3) else wrap_top
-            if sev in sev_fills:
-                ws_det.cell(row=r, column=3).fill = sev_fills[sev]
-                ws_det.cell(row=r, column=3).font = sev_fonts[sev]
+                cell.alignment = center_mid if c_idx >= 2 else wrap_top
+            v_cell = ws_sum.cell(row=r, column=2)
+            v_cell.fill = sev_fills[verdict]
+            v_cell.font = sev_fonts[verdict]
 
-    ws_det.freeze_panes = "A2"
-    for col_letter, width in (("A", 8), ("B", 28), ("C", 12), ("D", 18), ("E", 18), ("F", 56), ("G", 40)):
-        ws_det.column_dimensions[col_letter].width = width
+        ws_sum.freeze_panes = "A2"
+        for col_letter, width in (("A", 36), ("B", 14), ("C", 12), ("D", 12), ("E", 12), ("F", 12)):
+            ws_sum.column_dimensions[col_letter].width = width
 
-    wb.save(str(dst_path))
+        ws_det = wb.create_sheet(title="风险明细")
+        det_headers = ["序号", "文件名", "风险级别", "检查类别", "定位", "问题详情", "整改建议"]
+        ws_det.append(det_headers)
+        for col_idx in range(1, len(det_headers) + 1):
+            c = ws_det.cell(row=1, column=col_idx)
+            c.fill = hdr_fill
+            c.font = hdr_font
+            c.alignment = center_mid
+
+        if not issues:
+            ws_det.append([1, "全部文档", "通过", "合规预检", "全文", "未发现任何高危、预警或提示项", "可直接进入归档交付"])
+            ws_det.cell(row=2, column=3).fill = sev_fills["通过"]
+            ws_det.cell(row=2, column=3).font = sev_fonts["通过"]
+        else:
+            for idx, it in enumerate(issues, 1):
+                sev = _clean_excel_text(it["severity"])
+                ws_det.append([
+                    idx,
+                    _clean_excel_text(it["file"]),
+                    sev,
+                    _clean_excel_text(it["category"]),
+                    _clean_excel_text(it["location"]),
+                    _clean_excel_text(it["detail"]),
+                    _clean_excel_text(it["suggestion"]),
+                ])
+                r = ws_det.max_row
+                for c_idx in range(1, 8):
+                    cell = ws_det.cell(row=r, column=c_idx)
+                    _mark_safe_excel_text_cell(cell)
+                    cell.font = body_font
+                    cell.alignment = center_mid if c_idx in (1, 3) else wrap_top
+                if sev in sev_fills:
+                    ws_det.cell(row=r, column=3).fill = sev_fills[sev]
+                    ws_det.cell(row=r, column=3).font = sev_fonts[sev]
+
+        ws_det.freeze_panes = "A2"
+        for col_letter, width in (("A", 8), ("B", 28), ("C", 12), ("D", 18), ("E", 18), ("F", 56), ("G", 40)):
+            ws_det.column_dimensions[col_letter].width = width
+
+        wb.save(str(dst_path))
+    finally:
+        wb.close()
 
 
 def _normalize_check_config(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1269,7 +1382,17 @@ def _accept_revisions_in_element(root) -> Dict[str, int]:
 
     _clean_node(root)
 
-    # 3) 合并或清理段落尾标记被删除的段落（保留含 sectPr 或单元格唯一段落以保证 schema 合法）
+    # 3) 合并或清理段落尾标记被删除的段落（保护含 sectPr 或任意 OOXML 块级容器的唯一段落，防止生成非法空容器 XML）
+    must_keep_one_para_parents = {
+        tc_tag,
+        qn("w:txbxContent"),
+        qn("w:hdr"),
+        qn("w:ftr"),
+        qn("w:footnote"),
+        qn("w:endnote"),
+        qn("w:body"),
+    }
+
     def _cleanup_deleted_para_marks(parent):
         idx = 0
         while idx < len(parent):
@@ -1278,8 +1401,11 @@ def _accept_revisions_in_element(root) -> Dict[str, int]:
                 ppr = ch.find(ppr_tag)
                 has_sect = ppr is not None and ppr.find(sectpr_tag) is not None
                 content_children = [sub for sub in list(ch) if sub.tag != ppr_tag]
-                is_sole_tc_para = parent.tag == tc_tag and len(parent.findall(p_tag)) <= 1
-                if not has_sect and not is_sole_tc_para:
+                is_sole_container_para = (
+                    parent.tag in must_keep_one_para_parents
+                    and len(parent.findall(p_tag)) <= 1
+                )
+                if not has_sect and not is_sole_container_para:
                     if not content_children:
                         parent.remove(ch)
                         continue

@@ -494,9 +494,13 @@ def range_has_visible_objects(doc, page_range) -> Tuple[bool, str]:
 
 
 
-def process_word_core(word_path: Path) -> Tuple[str, List[int]]:
+def process_word_core(
+    word_path: Path,
+    shared_word_ctx: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, List[int]]:
     word = None
     doc = None
+    prog_id = "Word.Application"
     deleted_pages: List[int] = []
     fixed_manual_pages: List[int] = []
     kept_layout_pages: List[Tuple[int, str]] = []
@@ -508,6 +512,7 @@ def process_word_core(word_path: Path) -> Tuple[str, List[int]]:
     backup_path: Optional[Path] = None
     doc_modified = False
     com_initialized = False
+    own_word = shared_word_ctx is None
 
     def ensure_backup() -> bool:
         nonlocal backup_done, backup_path
@@ -523,33 +528,56 @@ def process_word_core(word_path: Path) -> Tuple[str, List[int]]:
         return True
 
     try:
-        try:
-            import pythoncom
-            pythoncom.CoInitialize()
-            com_initialized = True
-        except Exception:
-            com_initialized = False
+        if own_word:
+            try:
+                import pythoncom
+                pythoncom.CoInitialize()
+                com_initialized = True
+            except Exception:
+                com_initialized = False
+        elif not shared_word_ctx.get("com_initialized"):
+            try:
+                import pythoncom
+                pythoncom.CoInitialize()
+                shared_word_ctx["com_initialized"] = True
+            except Exception:
+                shared_word_ctx["com_initialized"] = False
         # Windows 上 Microsoft Word 以可写方式打开文档后会独占文件锁，
         # 必须在 Documents.Open 之前预创建独立备份；若最终未做修改则在 finally 中清理未用备份。
         if not ensure_backup():
             return "备份失败，已跳过", []
 
-        safe_update_terminal(f"[*] [{word_path.name}] 启动 Word / WPS 引擎...")
-        word, _ = com_office.dispatch_word_app(win32com.client.DispatchEx)
-        try:
-            word.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
-        except Exception:
-            pass
-        word.Visible = False
-        word.DisplayAlerts = 0
+        if own_word:
+            safe_update_terminal(f"[*] [{word_path.name}] 启动 Word / WPS 引擎...")
+            word, prog_id = com_office.dispatch_word_app(win32com.client.DispatchEx)
+            try:
+                word.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
+            except Exception:
+                pass
+            word.Visible = False
+            word.DisplayAlerts = 0
+        else:
+            word = shared_word_ctx.get("word")
+            prog_id = shared_word_ctx.get("prog_id", "Word.Application")
+            if word is None:
+                safe_update_terminal(f"[*] [{word_path.name}] 启动 Word / WPS 引擎（批处理复用）...")
+                word, prog_id = com_office.dispatch_word_app(win32com.client.DispatchEx)
+                try:
+                    word.AutomationSecurity = 3
+                except Exception:
+                    pass
+                word.Visible = False
+                word.DisplayAlerts = 0
+                shared_word_ctx["word"] = word
+                shared_word_ctx["prog_id"] = prog_id
 
         heartbeat_state["stage"] = "打开文档"
         safe_update_terminal(f"[*] [{word_path.name}] 正在打开文档...")
-        doc = word.Documents.Open(
-            str(word_path),
-            ConfirmConversions=False,
-            ReadOnly=False,
-            PasswordDocument="",
+        doc = com_office.open_word_document(
+            word,
+            str(word_path.resolve()),
+            read_only=False,
+            prog_id=prog_id,
         )
 
         heartbeat_state["stage"] = "重新分页"
@@ -702,6 +730,15 @@ def process_word_core(word_path: Path) -> Tuple[str, List[int]]:
 
     except pywintypes.com_error as e:
         safe_update_terminal(f"❌ [{word_path.name}] Word 引擎故障: {e}")
+        if not own_word and shared_word_ctx is not None:
+            hresult = e.args[0] if getattr(e, "args", None) else None
+            if hresult in (-2147023174, -2147417851, -2147023170, -2147417848, -2147023169):
+                try:
+                    if shared_word_ctx.get("word") is not None:
+                        shared_word_ctx["word"].Quit(0)
+                except Exception:
+                    pass
+                shared_word_ctx["word"] = None
         return "处理失败", []
 
     except Exception as e:
@@ -721,18 +758,19 @@ def process_word_core(word_path: Path) -> Tuple[str, List[int]]:
         except Exception:
             pass
 
-        try:
-            if word is not None:
-                word.Quit()
-        except Exception:
-            pass
+        if own_word:
+            try:
+                if word is not None:
+                    word.Quit()
+            except Exception:
+                pass
 
         if (not doc_modified) and backup_path is not None and backup_path.exists():
             try:
                 backup_path.unlink()
             except Exception:
                 pass
-        if com_initialized:
+        if own_word and com_initialized:
             try:
                 import pythoncom
                 pythoncom.CoUninitialize()
@@ -780,42 +818,66 @@ def run_rm_blank(target_path: str, detect_scanned_blank: bool = False) -> Dict[s
         failed_files = []
         skipped_too_many = []
         error_statuses = {"文件受损/加密", "处理失败", "依赖缺失", "备份失败，已跳过"}
+        word_file_count = sum(1 for f in files if f.suffix.lower() != ".pdf")
+        shared_word_ctx: Optional[Dict[str, Any]] = (
+            {"word": None, "prog_id": "Word.Application", "com_initialized": False}
+            if word_file_count > 1
+            else None
+        )
 
-        for idx, f in enumerate(files, 1):
-            if bridge.is_cancelled():
-                return {
-                    "status": "cancelled",
-                    "msg": f"任务已中止（已处理 {processed}/{len(files)} 个文件，累计处理 {total_changed} 页）",
-                    "data": {"output_path": str(root if root.is_dir() else root.parent)},
-                }
-            processed += 1
-            bridge.update_progress(idx - 1, len(files), f"扫描 {f.name} ({idx}/{len(files)})")
-            safe_update_terminal(f"[*] 开始处理: {f.name}")
+        try:
+            for idx, f in enumerate(files, 1):
+                if bridge.is_cancelled():
+                    return {
+                        "status": "cancelled",
+                        "msg": f"任务已中止（已处理 {processed}/{len(files)} 个文件，累计处理 {total_changed} 页）",
+                        "data": {"output_path": str(root if root.is_dir() else root.parent)},
+                    }
+                processed += 1
+                bridge.update_progress(idx - 1, len(files), f"扫描 {f.name} ({idx}/{len(files)})")
+                safe_update_terminal(f"[*] 开始处理: {f.name}")
 
-            if f.suffix.lower() == ".pdf":
-                status_text, changed_pages = process_pdf_core(f, detect_scanned_blank=bool(detect_scanned_blank))
-            else:
-                status_text, changed_pages = process_word_core(f)
+                if f.suffix.lower() == ".pdf":
+                    status_text, changed_pages = process_pdf_core(f, detect_scanned_blank=bool(detect_scanned_blank))
+                elif shared_word_ctx is not None:
+                    status_text, changed_pages = process_word_core(f, shared_word_ctx=shared_word_ctx)
+                else:
+                    status_text, changed_pages = process_word_core(f)
 
-            if status_text == "已中止" or bridge.is_cancelled():
-                return {
-                    "status": "cancelled",
-                    "msg": f"任务已中止（已处理 {processed - 1}/{len(files)} 个文件，累计处理 {total_changed} 页）",
-                    "data": {"output_path": str(root)},
-                }
+                if status_text == "已中止" or bridge.is_cancelled():
+                    return {
+                        "status": "cancelled",
+                        "msg": f"任务已中止（已处理 {processed - 1}/{len(files)} 个文件，累计处理 {total_changed} 页）",
+                        "data": {"output_path": str(root)},
+                    }
 
-            total_changed += len(changed_pages)
+                total_changed += len(changed_pages)
 
-            if status_text in error_statuses:
-                failed_files.append(f"{f.name} ({status_text})")
-            elif status_text == "候选过多，已跳过":
-                skipped_too_many.append(f.name)
+                if status_text in error_statuses:
+                    failed_files.append(f"{f.name} ({status_text})")
+                elif status_text == "候选过多，已跳过":
+                    skipped_too_many.append(f.name)
 
-            if changed_pages:
-                safe_update_terminal(f"[√] {f.name}: {status_text} | 处理页码: {', '.join(map(str, changed_pages))}")
-            else:
-                safe_update_terminal(f"[*] {f.name}: {status_text}")
-            bridge.update_progress(idx, len(files), f"已完成 {idx}/{len(files)}")
+                if changed_pages:
+                    safe_update_terminal(f"[√] {f.name}: {status_text} | 处理页码: {', '.join(map(str, changed_pages))}")
+                else:
+                    safe_update_terminal(f"[*] {f.name}: {status_text}")
+                bridge.update_progress(idx, len(files), f"已完成 {idx}/{len(files)}")
+        finally:
+            if shared_word_ctx is not None:
+                if shared_word_ctx.get("word") is not None:
+                    try:
+                        shared_word_ctx["word"].Quit(0)
+                    except Exception:
+                        pass
+                    shared_word_ctx["word"] = None
+                if shared_word_ctx.get("com_initialized"):
+                    try:
+                        import pythoncom
+                        pythoncom.CoUninitialize()
+                    except Exception:
+                        pass
+                    shared_word_ctx["com_initialized"] = False
 
         # 单文件模式返回具体文件本身（而非父目录），避免接力到下一个工具时误处理整个目录
         output_ref = str(root)

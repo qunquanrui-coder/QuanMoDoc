@@ -1303,19 +1303,13 @@ def run_pipeline(
                                 bridge.update_terminal("  └─ 仅 1 份 PDF，自动直通进入下一步")
                                 bridge.update_progress(1, 1, f"已完成{step_prefix}")
                                 continue
-                            merge_dir = stage_dir / f"s{step_idx}_m"
-                            merge_dir.mkdir(parents=True, exist_ok=True)
-                            staged_pdfs = []
-                            for m_i, (orig, p, _ex, _meta) in enumerate(pdf_items):
-                                item_dir = merge_dir / f"{m_i:03d}"
-                                item_dir.mkdir(parents=True, exist_ok=True)
-                                # 使用原始文件名作为书签基准，避免前序步骤的 _去边/_可搜索 后缀污染书签
-                                clean_pdf_name = f"{orig.stem}.pdf"
-                                dst = item_dir / clean_pdf_name
-                                shutil.copy2(p, dst)
-                                staged_pdfs.append(str(dst))
+                            # 直接传递隔离区短路径 + 原始文件名作为书签标题，既消除数百 MB 冗余拷贝又彻底避免超长路径越过 Windows MAX_PATH
+                            staged_pdfs = [str(p) for _orig, p, _ex, _meta in pdf_items]
+                            bm_titles = [orig.stem for orig, _p, _ex, _meta in pdf_items]
                             safe_merge_name = core_pdf_merge._validate_output_name(str(opts.get("merge_name") or "流水线合并.pdf"))
-                            res = core_pdf_merge.run_pdf_merge(staged_pdfs, safe_merge_name, True, 0)
+                            res = core_pdf_merge.run_pdf_merge(
+                                staged_pdfs, safe_merge_name, True, 0, bookmark_titles=bm_titles
+                            )
                             if res.get("status") == "cancelled":
                                 return {"status": "cancelled", "msg": "流水线已由用户中止"}
                             if res.get("status") != "success":
@@ -1326,6 +1320,59 @@ def run_pipeline(
                                     f"  └─ ⚠️ 有 {len(non_pdf_items)} 个非 PDF 文件未参与合并，将原样随同保留输出"
                                 )
                             current_files = [(out_parent / safe_merge_name, merged_file, True, None)] + non_pdf_items
+                            total_executed_steps += 1
+                        elif step_id == "unlock":
+                            import core_unlock
+                            pdf_indices = [
+                                i for i, (_, wk, _, _) in enumerate(current_files)
+                                if wk.is_file() and wk.suffix.lower() == ".pdf"
+                            ]
+                            if not pdf_indices:
+                                raise RuntimeError("步骤「PDF 权限解密」未匹配到任何 PDF 文件（请检查输入类型或在前序添加「Office 转 PDF」）")
+                            if len(pdf_indices) == 1:
+                                ci = pdf_indices[0]
+                                orig, wk, ex, pdf_meta = current_files[ci]
+                                new_wk, did_run = _run_step_on_file("unlock", wk, run_opts, orig_path=orig)
+                                next_files = list(current_files)
+                                next_files[ci] = (orig, new_wk, ex, pdf_meta)
+                                current_files = next_files
+                            else:
+                                # 批量合并在同一个隔离目录交由单个 unlock 子进程处理，避免 N 份 PDF 启动 N 次 Python 解释器
+                                u_dir = stage_dir / f"s{step_idx}_u"
+                                u_dir.mkdir(parents=True, exist_ok=True)
+                                u_map: Dict[int, Path] = {}
+                                for ui, ci in enumerate(pdf_indices):
+                                    _orig, wk, _, _ = current_files[ci]
+                                    u_src = u_dir / f"u_{ui:04d}.pdf"
+                                    try:
+                                        os.link(str(wk), str(u_src))
+                                    except OSError:
+                                        shutil.copy2(wk, u_src)
+                                    u_map[ci] = u_src
+                                res = core_unlock.run_unlock(
+                                    str(u_dir),
+                                    str(run_opts.get("unlock_pwd") or ""),
+                                    True,
+                                    True,
+                                    0,
+                                    True,
+                                )
+                                if res.get("status") == "cancelled":
+                                    return {"status": "cancelled", "msg": "流水线已由用户中止"}
+                                if res.get("status") not in ("success", "partial"):
+                                    raise RuntimeError(res.get("msg") or "PDF 权限解密失败")
+                                next_files = list(current_files)
+                                failed_names = []
+                                for ci, u_src in u_map.items():
+                                    orig, _, ex, pdf_meta = current_files[ci]
+                                    unlocked_p = u_src.with_name(f"{u_src.stem}_unlocked.pdf")
+                                    if unlocked_p.is_file():
+                                        next_files[ci] = (orig, unlocked_p, ex, pdf_meta)
+                                    else:
+                                        failed_names.append(orig.name)
+                                if failed_names:
+                                    raise RuntimeError(f"PDF 权限解密失败：{', '.join(failed_names)}")
+                                current_files = next_files
                             total_executed_steps += 1
                         elif step_id == "word2pdf":
                             import core_word2pdf

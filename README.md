@@ -5,11 +5,11 @@
   <p><strong>面向 Windows 办公场景的本地桌面文档处理工坊</strong>（原名「泉泉的百宝箱」）</p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-v2.6.2-0ea5e9?style=flat-square" alt="Version v2.6.2" />
+    <img src="https://img.shields.io/badge/Version-v2.7.0-0ea5e9?style=flat-square" alt="Version v2.7.0" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-14b8a6?style=flat-square" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Python-3.10%2B-3b82f6?style=flat-square" alt="Python 3.10+" />
     <img src="https://img.shields.io/badge/OCR-PP--OCRv5%2Fv6%20多进程%20%2B%20Tesseract-10b981?style=flat-square" alt="PP-OCRv5/v6 Multiprocess + Tesseract" />
-    <img src="https://img.shields.io/badge/Tests-137%20Passed-22c55e?style=flat-square" alt="137 Tests Passed" />
+    <img src="https://img.shields.io/badge/Tests-149%20Passed-22c55e?style=flat-square" alt="149 Tests Passed" />
     <img src="https://img.shields.io/badge/Privacy-100%25%20本地离线-6366f1?style=flat-square" alt="100% Offline" />
   </p>
 

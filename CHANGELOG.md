@@ -1,5 +1,35 @@
 # 更新日志
 
+## v2.7.0
+
+- **全项目 3-Agent 独立交叉验证审计 — 高危/中危真 Bug 清零 + 实测高收益性能与防膨胀升级**：
+  - **文档极限瘦身（[core_compress.py](core_compress.py)）**：
+    - 清晰度分析与每轮压力批量图像编码改用有界 `ThreadPoolExecutor`（先在主线程执行 `Image.init()` 彻底规避 Pillow 9.5.0 全局注册字典竞态，PyMuPDF 调用严格留在主线程，退出时安全关闭并响应中止信号）；PNG 编码缓存键剥离无意义的 `quality` 并归一化 `scale >= 0.995`，消除二分重复编码；智能压缩模式下原文件远大于目标（`> 1.5x`）时无损预处理跳过耗时 Flate 全流重压。
+    - 修复 PDF 含 `/Decode` 数组（如反相灰度 `[1 0]`）图像在智能与深度压缩中被重编码为全黑缺陷；修复 DOCX 含 EXIF 旋转标签照片压缩后方向倒转；修复旧版 `.doc` 升级为 `.docx` 后体积已达标时被静默丢弃、及 `.doc` 走 `com_office.open_word_document()` 统一防弹窗；补齐 `run_process_with_heartbeat` 强杀兜底、临时目录清理容错与文件夹批量全局进度条。
+  - **多进程 AI OCR 与通用文字提取（[core_ocr.py](core_ocr.py)、[core_ocr_extract.py](core_ocr_extract.py)）**：
+    - `ocrmypdf` 改为 PEP 562 模块级延迟加载（单进程/工作进程减少无谓启动耗时，同时保持兼容性）；多 PDF 文件夹批量 OCR 复用单一懒加载共享进程池 `_SharedOcrPool`（兼容 Python 3.10，不依赖 `max_tasks_per_child`），精准区分单文档业务异常与 `BrokenProcessPool`（仅进程池真崩溃时销毁并回退单进程续跑）。
+    - `core_ocr_extract.py` 改为按帧 `im.seek()` 流式读取多页 TIFF（消除大 TIFF 内存峰值），并在扫描页/帧总数 `>= 12` 时启用轻量描述符多进程并发（零 NumPy 数组跨进程传输，严格按原始文件与页序重组）；修复末尾空目录覆盖 `base_dir` 问题。
+  - **PDF 精准换页、去黑边、图转 PDF、提取 Word、解密、水印、外链修复与流水线**：
+    - [core_pdf_replace.py](core_pdf_replace.py)：未旋转 RGB/L JPEG 原流直嵌（消除 4×~35× PNG 体积膨胀并大幅提速，实测 5 页换图 `50.9 MB / 1.58s → 12.1 MB / 0.04s`）；Word/WPS `LINK_NAMED` 命名书签与跨页链接自动解析转为有效 `LINK_GOTO`；修复 90°/180°/270° 旋转页链接还原时双重旋转漂移（乘以 `derotation_matrix`）。
+    - [core_pdf_cleaner.py](core_pdf_cleaner.py)：移除破坏性 `page.set_cropbox(page.mediabox)`（修复非零 Y 原点 MediaBox 抛 `ValueError` 并保留原裁剪框）；超大海报页渲染比例限幅防 OOM；新增贴边带框表格保护与 15% 几何安全护栏，防止带边框标书表格被整页涂白；启用 `deflate=True, garbage=3` 存盘。
+    - [core_img2pdf.py](core_img2pdf.py)：保留 300-DPI PNG/TIFF 原始 DPI 元数据（修复 A4 扫描图被放大 3.125 倍成巨幅海报页缺陷）；32 位 RGBA `.bmp` 纳入白底合成避免透明变黑；4 张及以上图片启用有界多线程转换并保序。
+    - [core_pdf2word.py](core_pdf2word.py)：纯图模式改用内存 `io.BytesIO` 消除临时 PNG 磁盘 I/O，补齐取消时临时目录清理容错。
+    - [core_unlock.py](core_unlock.py)：修复仅设 owner 密码 PDF 在 `allow_empty=False` 下被无密放行缺陷。
+    - [core_pdf_watermark.py](core_pdf_watermark.py)：修复纯文本 PDF 启用底层水印时误报扫描件遮挡警告（改为插入水印前检测原页底图）。
+    - [core_pdf_link_fix.py](core_pdf_link_fix.py)：修复 `target_folder=""` 模式下 `./子目录/文件` 被错误解析至进程工作目录的问题。
+    - [core_pdf_merge.py](core_pdf_merge.py) & [core_pipeline.py](core_pipeline.py)：流水线合并步通过 `bookmark_titles` 直传短路径（零拷贝并彻底规避 Windows 260 字符 `MAX_PATH` 溢出）；多 PDF 解密步自动合批为单次子进程调用。
+  - **Word 排版规整、标书防废标体检、文档差异比对与发票提取**：
+    - [core_word_format.py](core_word_format.py)：引入单文档 O(1) `_StyleCache` 样式继承缓存 + 底层 `<w:tr>/<w:tc>` 直读（大标书排版提速 **7× 以上**，并修复孤儿首行 `<w:vMerge/>` 导致 `row.cells` 崩溃）；修复多节奇偶页眉/页脚被奇数页眉继承状态错误嵌套跳过的问题；批量 `.doc` 升级与 `update_fields` 复用单个 Word/WPS COM 会话。
+    - [core_tender_check.py](core_tender_check.py)：Excel 体检报告防公式注入（强制文本类型 `data_type="s"` + `quotePrefix` 防护并正确关闭工作簿）；PDF 黑名单与必需项支持跨行折行拼接匹配；DOCX 补齐块级 `<w:sdt>` 封面/控件扫描与直读 `<w:tr>/<w:tc>`；脱敏清理 `_cleanup_deleted_para_marks` 保护全部 OOXML 块级容器（`w:tc`/`w:txbxContent`/`w:hdr`/`w:ftr`/`w:footnote`/`w:endnote`/`w:body`）不留空容器；低清图片检测忽略细长分隔条、缓存同 `rid` 像素尺寸并适配 90°/270° 旋转图；补充逐块取消检查。
+    - [core_diff.py](core_diff.py)：Word 读取完整覆盖 `<w:ins>` 修订插入、`<w:sdt>` 控件与文本框并直读 `<w:tr>/<w:tc>`；位置标签与待比对文本分离（表格顶部插 1 行不再触发后续 50 行连环 `replace` 误报）；引入 Patience 唯一行锚点分治 + `SequenceMatcher(autojunk=False)`（4000 行重复标书响应提速 **950×** 且不塌陷高频「无偏离」行）；Excel 差异报告改为单次 `openpyxl` 直写防公式注入，纯值工作簿免二次 `data_only=True` 装载并增加单元格循环取消检查。
+    - [core_invoice.py](core_invoice.py)：修复多明细「免税」发票被误拼出假税额缺陷；数字电子发票优先走 `fitz` 快速提取通道（实测提速 **3.9×+**，字段不全时自动回退 `pdfplumber`）；补齐末张发票提取后取消守卫防止误写 `errors.txt`。
+  - **Office COM 稳定性、API 锁序与前端队列交互修复**：
+    - [core_blank_page.py](core_blank_page.py)、[core_word2pdf.py](core_word2pdf.py)、[core_word_merge.py](core_word_merge.py)、[core_word_split.py](core_word_split.py)：全部 Word `Documents.Open` 统一经由 `com_office.open_word_document()`（消除空密码弹窗死锁与 WPS `Visible=False` 崩溃），Excel 打开同样传入非空防弹窗虚拟密码；`core_blank_page` 多 Word 批处理复用单一 COM 实例；`core_word_split` 修正段落级 `w:outlineLvl` 优先级与深层 5 级样式链 XML 元素去重，拆分章节优先进程内 `FormattedText` 直写（免 0.5s 睡眠与剪贴板竞态，异常自动回退）。
+    - [app_api.py](app_api.py)：修正 `_global_task_lock` 与 `_com_lock` 加锁顺序，重复触发的 COM 长任务立即返回提示而不再静默排队。
+    - [web/script.js](web/script.js)、[web/index.html](web/index.html)、[build_modern.py](build_modern.py)：队列元数据异步查询增加 `inflightQueueMeta` 去重，自然排序/上下移动/移除/清空跳过重复扫描；结果接力 `relayOutputToTool` 校验队列新增数并拦截非 Word 输出送往 `Word 目录拆解`；版本号统一升级至 `v2.7.0`。
+- **全量回归测试、实测性能基准与 WebView2 冒烟验证（149 项全部通过）**：
+  - [tests/test_v270_perf_and_audit.py](tests/test_v270_perf_and_audit.py) 新增 12 组全链路回归测试覆盖全部审计修复点与性能路径，全套 **149 项单元测试 + 实测基准校验 + WebView2 真窗口冒烟全部通过**。
+
 ## v2.6.2
 
 - **新增独立工具「PDF 外链修复（跨电脑相对路径一键修复与断链体检）」并原生接入自动化流水线**：

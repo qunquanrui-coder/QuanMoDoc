@@ -633,7 +633,173 @@ def _extract_visible_para_text(p_el) -> str:
     return "".join(parts)
 
 
-def _compute_toc_paragraph_set(paragraphs: Sequence[Any]) -> Set[Any]:
+class _StyleCache:
+    """单文档 O(1) 样式查找与属性继承缓存，避免 python-docx 每次访问 para.style 全表 XPath 扫描。"""
+
+    def __init__(self, doc) -> None:
+        self._styles_by_id: Dict[str, Any] = {}
+        self.default_style_id: Optional[str] = None
+        self._name_by_id: Dict[str, str] = {}
+        self._base_by_id: Dict[str, Optional[str]] = {}
+        self._toc_cache: Dict[str, bool] = {}
+        self._outline_cache: Dict[str, Optional[int]] = {}
+        self._bold_cache: Dict[str, Optional[bool]] = {}
+        self._num_chain_cache: Dict[str, Tuple[Tuple[str, Optional[str], Optional[str]], ...]] = {}
+
+        styles_el = getattr(getattr(doc, "styles", None), "_element", None)
+        if styles_el is None:
+            return
+        style_tag = qn("w:style")
+        type_attr = qn("w:type")
+        sid_attr = qn("w:styleId")
+        def_attr = qn("w:default")
+        name_tag = qn("w:name")
+        based_tag = qn("w:basedOn")
+        val_attr = qn("w:val")
+
+        for st_el in styles_el.findall(style_tag):
+            if (st_el.get(type_attr) or "paragraph") != "paragraph":
+                continue
+            sid = st_el.get(sid_attr)
+            if not sid:
+                continue
+            self._styles_by_id[sid] = st_el
+            if self.default_style_id is None and (st_el.get(def_attr) or "").lower() in ("1", "true", "on"):
+                self.default_style_id = sid
+            nm_el = st_el.find(name_tag)
+            self._name_by_id[sid] = (nm_el.get(val_attr) if nm_el is not None else "") or sid
+            bo_el = st_el.find(based_tag)
+            self._base_by_id[sid] = bo_el.get(val_attr) if bo_el is not None else None
+
+        if self.default_style_id is None and "Normal" in self._styles_by_id:
+            self.default_style_id = "Normal"
+
+    def get_para_style_id(self, p_el) -> Optional[str]:
+        pPr = p_el.find(qn("w:pPr"))
+        if pPr is not None:
+            ps = pPr.find(qn("w:pStyle"))
+            if ps is not None:
+                sid = ps.get(qn("w:val"))
+                if sid and sid in self._styles_by_id:
+                    return sid
+        return self.default_style_id
+
+    def is_toc_style(self, sid: Optional[str]) -> bool:
+        if not sid:
+            return False
+        cached = self._toc_cache.get(sid)
+        if cached is not None:
+            return cached
+        nm = (self._name_by_id.get(sid) or "").strip().lower()
+        res = nm.startswith("toc") or nm.startswith("目录")
+        self._toc_cache[sid] = res
+        return res
+
+    def get_outline_level(self, sid: Optional[str]) -> Optional[int]:
+        if not sid:
+            return None
+        if sid in self._outline_cache:
+            return self._outline_cache[sid]
+        pPr_tag = qn("w:pPr")
+        ol_tag = qn("w:outlineLvl")
+        val_attr = qn("w:val")
+        seen: Set[str] = set()
+        cur: Optional[str] = sid
+        result: Optional[int] = None
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            st_el = self._styles_by_id.get(cur)
+            if st_el is None:
+                break
+            st_pPr = st_el.find(pPr_tag)
+            if st_pPr is not None:
+                ol = st_pPr.find(ol_tag)
+                if ol is not None:
+                    val_str = ol.get(val_attr)
+                    if val_str is not None:
+                        try:
+                            raw_val = int(val_str)
+                            result = (raw_val + 1) if (0 <= raw_val <= 8) else None
+                            break
+                        except ValueError:
+                            pass
+            s_name = (self._name_by_id.get(cur) or "").replace(" ", "")
+            m = re.fullmatch(r"(?:Heading|标题)([1-9])", s_name, re.IGNORECASE)
+            if m:
+                result = int(m.group(1))
+                break
+            cur = self._base_by_id.get(cur)
+        self._outline_cache[sid] = result
+        return result
+
+    def is_bold(self, sid: Optional[str]) -> Optional[bool]:
+        if not sid:
+            return None
+        if sid in self._bold_cache:
+            return self._bold_cache[sid]
+        rPr_tag = qn("w:rPr")
+        b_tag = qn("w:b")
+        val_attr = qn("w:val")
+        seen: Set[str] = set()
+        cur: Optional[str] = sid
+        result: Optional[bool] = None
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            st_el = self._styles_by_id.get(cur)
+            if st_el is None:
+                break
+            rPr = st_el.find(rPr_tag)
+            if rPr is not None:
+                b = rPr.find(b_tag)
+                if b is not None:
+                    val = (b.get(val_attr) or "").strip().lower()
+                    result = val not in ("0", "false", "off")
+                    break
+            cur = self._base_by_id.get(cur)
+        self._bold_cache[sid] = result
+        return result
+
+    def get_num_chain(self, sid: Optional[str]) -> Tuple[Tuple[str, Optional[str], Optional[str]], ...]:
+        if not sid:
+            return ()
+        cached = self._num_chain_cache.get(sid)
+        if cached is not None:
+            return cached
+        pPr_tag = qn("w:pPr")
+        numPr_tag = qn("w:numPr")
+        nid_tag = qn("w:numId")
+        ilvl_tag = qn("w:ilvl")
+        val_attr = qn("w:val")
+        entries: List[Tuple[str, Optional[str], Optional[str]]] = []
+        seen: Set[str] = set()
+        cur: Optional[str] = sid
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            st_el = self._styles_by_id.get(cur)
+            if st_el is None:
+                break
+            st_nid: Optional[str] = None
+            st_ilvl: Optional[str] = None
+            st_pPr = st_el.find(pPr_tag)
+            st_numPr = st_pPr.find(numPr_tag) if st_pPr is not None else None
+            if st_numPr is not None:
+                nid_el = st_numPr.find(nid_tag)
+                if nid_el is not None and nid_el.get(val_attr) is not None:
+                    st_nid = str(nid_el.get(val_attr))
+                ilvl_el = st_numPr.find(ilvl_tag)
+                if ilvl_el is not None and ilvl_el.get(val_attr) is not None:
+                    st_ilvl = str(ilvl_el.get(val_attr))
+            entries.append((cur, st_nid, st_ilvl))
+            cur = self._base_by_id.get(cur)
+        res = tuple(entries)
+        self._num_chain_cache[sid] = res
+        return res
+
+
+def _compute_toc_paragraph_set(
+    paragraphs: Sequence[Any],
+    style_cache: Optional[_StyleCache] = None,
+) -> Set[Any]:
     """
     结合样式名、复杂域状态机（fldChar begin/separate/end，跨 run 拼接 instrText）与 PAGEREF _Toc 精准判定目录段落，
     避免把正文中的普通页码交叉引用（PAGEREF _Ref...）误判为目录而漏排版。
@@ -646,9 +812,13 @@ def _compute_toc_paragraph_set(paragraphs: Sequence[Any]) -> Set[Any]:
         is_toc = False
 
         # 1) 样式名（TOC 1~9 / 目录 1~9）
-        st_name = (para.style.name or "").strip().lower() if para.style else ""
-        if st_name.startswith("toc") or st_name.startswith("目录"):
-            is_toc = True
+        if style_cache is not None:
+            if style_cache.is_toc_style(style_cache.get_para_style_id(p_el)):
+                is_toc = True
+        else:
+            st_name = (para.style.name or "").strip().lower() if para.style else ""
+            if st_name.startswith("toc") or st_name.startswith("目录"):
+                is_toc = True
 
         # 2) 处于跨段落活跃 TOC 复杂域内
         if any(f["is_toc"] for f in field_stack):
@@ -724,8 +894,11 @@ def _style_is_bold(style) -> Optional[bool]:
     return None
 
 
-def _paragraph_is_mostly_bold(para) -> bool:
-    style_bold = _style_is_bold(para.style) is True
+def _paragraph_is_mostly_bold(para, style_cache: Optional[_StyleCache] = None) -> bool:
+    if style_cache is not None:
+        style_bold = style_cache.is_bold(style_cache.get_para_style_id(para._element)) is True
+    else:
+        style_bold = _style_is_bold(para.style) is True
     total_chars = 0
     bold_chars = 0
     t_tag = qn("w:t")
@@ -750,7 +923,11 @@ def _paragraph_is_mostly_bold(para) -> bool:
     return total_chars > 0 and (bold_chars / total_chars) >= 0.7
 
 
-def _get_true_outline_level(para, toc_els: Optional[Set[Any]] = None) -> Optional[int]:
+def _get_true_outline_level(
+    para,
+    toc_els: Optional[Set[Any]] = None,
+    style_cache: Optional[_StyleCache] = None,
+) -> Optional[int]:
     """
     精确提取段落真实大纲级别（1~9；返回 7~9 以便上层区分高阶标题而不误当正文/假标题）。
     使用底层 XML 元素对象作为已访问集合，避免 python-docx 样式包装对象内存地址复用截断 3+ 级继承链。
@@ -775,6 +952,9 @@ def _get_true_outline_level(para, toc_els: Optional[Set[Any]] = None) -> Optiona
                     pass
 
     # 2) 遍历样式继承链（同时检查样式名 Heading 1~9 / 标题 1~9 与样式 pPr/w:outlineLvl）
+    if style_cache is not None:
+        return style_cache.get_outline_level(style_cache.get_para_style_id(p_el))
+
     seen_style_els = set()
     cur_style = para.style
     while cur_style is not None:
@@ -823,7 +1003,11 @@ def _is_valid_dotted_heading_tail(spaces: str, rest: str) -> bool:
     return True
 
 
-def _detect_fake_heading_level(para, toc_els: Optional[Set[Any]] = None) -> Optional[int]:
+def _detect_fake_heading_level(
+    para,
+    toc_els: Optional[Set[Any]] = None,
+    style_cache: Optional[_StyleCache] = None,
+) -> Optional[int]:
     """保守启发式识别未设置大纲样式的手打编号假标题（仅限 1~4 级短无句末标点段落，严防日期/小数/IP 误判）。"""
     p_el = para._element
     if (toc_els is not None and p_el in toc_els) or _paragraph_has_visual_object(para):
@@ -852,7 +1036,7 @@ def _detect_fake_heading_level(para, toc_els: Optional[Set[Any]] = None) -> Opti
         return 2
 
     # 3) 单级数字序号（`1. xxx` / `（1）xxx`）仅在较短且加粗时认定，避免误伤普通编号列表
-    is_bold = _paragraph_is_mostly_bold(para)
+    is_bold = _paragraph_is_mostly_bold(para, style_cache=style_cache)
     m_single = _FAKE_H3_SINGLE_NUM_RE.match(text)
     if m_single and len(text) <= 32 and is_bold and not _NON_HEADING_UNIT_RE.match(m_single.group(2)):
         return 3
@@ -1258,6 +1442,7 @@ def _extract_para_num_key(
     para,
     num_to_abstract: Dict[str, str],
     style_to_ilvl: Dict[Tuple[str, str], str],
+    style_cache: Optional[_StyleCache] = None,
 ) -> Optional[Tuple[str, str]]:
     """
     沿段落 pPr -> 完整样式继承链解析有效 (numId, ilvl)：
@@ -1269,7 +1454,8 @@ def _extract_para_num_key(
     eff_ilvl: Optional[str] = None
     style_ids: List[str] = []
 
-    pPr = para._element.find(qn("w:pPr"))
+    p_el = getattr(para, "_element", para)
+    pPr = p_el.find(qn("w:pPr"))
     numPr = pPr.find(qn("w:numPr")) if pPr is not None else None
     if numPr is not None:
         nid_el = numPr.find(qn("w:numId"))
@@ -1281,31 +1467,41 @@ def _extract_para_num_key(
         if ilvl_el is not None and ilvl_el.get(qn("w:val")) is not None:
             eff_ilvl = str(ilvl_el.get(qn("w:val")))
 
-    seen_style_els = set()
-    cur_style = para.style
-    while cur_style is not None:
-        st_el = getattr(cur_style, "_element", None)
-        if st_el is None or st_el in seen_style_els:
-            break
-        seen_style_els.add(st_el)
-        sid = st_el.get(qn("w:styleId"))
-        if sid:
-            style_ids.append(str(sid))
+    if style_cache is not None:
+        for sid, st_nid, st_ilvl in style_cache.get_num_chain(style_cache.get_para_style_id(p_el)):
+            style_ids.append(sid)
+            if eff_num_id is None and st_nid is not None:
+                eff_num_id = st_nid
+                if eff_num_id == "0":
+                    return None
+            if eff_ilvl is None and st_ilvl is not None:
+                eff_ilvl = st_ilvl
+    else:
+        seen_style_els = set()
+        cur_style = para.style
+        while cur_style is not None:
+            st_el = getattr(cur_style, "_element", None)
+            if st_el is None or st_el in seen_style_els:
+                break
+            seen_style_els.add(st_el)
+            sid = st_el.get(qn("w:styleId"))
+            if sid:
+                style_ids.append(str(sid))
 
-        st_pPr = st_el.find(qn("w:pPr"))
-        st_numPr = st_pPr.find(qn("w:numPr")) if st_pPr is not None else None
-        if st_numPr is not None:
-            if eff_num_id is None:
-                nid_el = st_numPr.find(qn("w:numId"))
-                if nid_el is not None and nid_el.get(qn("w:val")) is not None:
-                    eff_num_id = str(nid_el.get(qn("w:val")))
-                    if eff_num_id == "0":
-                        return None
-            if eff_ilvl is None:
-                ilvl_el = st_numPr.find(qn("w:ilvl"))
-                if ilvl_el is not None and ilvl_el.get(qn("w:val")) is not None:
-                    eff_ilvl = str(ilvl_el.get(qn("w:val")))
-        cur_style = getattr(cur_style, "base_style", None)
+            st_pPr = st_el.find(qn("w:pPr"))
+            st_numPr = st_pPr.find(qn("w:numPr")) if st_pPr is not None else None
+            if st_numPr is not None:
+                if eff_num_id is None:
+                    nid_el = st_numPr.find(qn("w:numId"))
+                    if nid_el is not None and nid_el.get(qn("w:val")) is not None:
+                        eff_num_id = str(nid_el.get(qn("w:val")))
+                        if eff_num_id == "0":
+                            return None
+                if eff_ilvl is None:
+                    ilvl_el = st_numPr.find(qn("w:ilvl"))
+                    if ilvl_el is not None and ilvl_el.get(qn("w:val")) is not None:
+                        eff_ilvl = str(ilvl_el.get(qn("w:val")))
+            cur_style = getattr(cur_style, "base_style", None)
 
     if not eff_num_id or eff_num_id == "0":
         return None
@@ -1461,84 +1657,33 @@ def _sync_heading_styles_and_numbering(
         pass
 
 
-def _upgrade_legacy_doc_to_docx(doc_path: Path, dst_docx: Path) -> None:
-    """使用 Word / WPS COM（强制禁用宏 + 虚拟密码防弹窗死锁 + 只读打开）将旧版 .doc 升级到临时 .docx。"""
-    import pythoncom
-    import pywintypes
-    import win32com.client
+class _BatchWordComSession:
+    """批量复用单个 Word / WPS COM 实例，避免文件夹批处理 .doc 升级或刷新目录时逐个冷启动 Office。"""
 
-    if bridge.is_cancelled():
-        raise InterruptedError("任务已由用户中止")
+    def __init__(self) -> None:
+        self.word: Any = None
+        self.prog_id: str = "Word.Application"
+        self._com_initialized: bool = False
+        self._unavailable: bool = False
 
-    word = None
-    doc = None
-    pythoncom.CoInitialize()
-    try:
+    def ensure_word(self) -> Tuple[Any, str]:
+        if self._unavailable:
+            raise RuntimeError("Word / WPS COM 不可用")
+        if self.word is not None:
+            return self.word, self.prog_id
+        import pythoncom
+        import win32com.client
+
+        if not self._com_initialized:
+            pythoncom.CoInitialize()
+            self._com_initialized = True
         try:
             word, prog_id = com_office.dispatch_word_app(win32com.client.DispatchEx)
         except Exception as exc:
-            raise RuntimeError("未能启动本机 Microsoft Word / WPS，无法升级旧版 .doc 文档（请安装 Office/WPS 或先将文件另存为 .docx）") from exc
-        if prog_id == "Word.Application":
-            word.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
-        else:
-            try:
-                word.AutomationSecurity = 3
-            except Exception:
-                pass
-        for attr, val in (("Visible", False), ("DisplayAlerts", 0)):
-            try:
-                setattr(word, attr, val)
-            except Exception:
-                pass
-        try:
-            doc = com_office.open_word_document(word, str(doc_path.resolve()), read_only=True, prog_id=prog_id)
-            if bridge.is_cancelled():
-                raise InterruptedError("任务已由用户中止")
-            doc.SaveAs(str(dst_docx.resolve()), FileFormat=16)  # wdFormatXMLDocument
-            doc.Close(0)
-            doc = None
-        except pywintypes.com_error as exc:
-            raise RuntimeError("旧版 .doc 打开或转换失败（可能受密码保护、文件损坏或 Word/WPS 处于弹窗状态）") from exc
-    finally:
-        if doc is not None:
-            try:
-                doc.Close(0)
-            except Exception:
-                pass
-            doc = None
-        if word is not None:
-            try:
-                word.Quit(0)  # wdDoNotSaveChanges
-            except Exception:
-                pass
-            word = None
-        gc.collect()
-        pythoncom.CoUninitialize()
-
-
-def _refresh_docx_fields_com(docx_path: Path) -> Tuple[bool, str]:
-    """
-    通过 Word / WPS COM 在独立临时副本上刷新目录、图表目录及全部域并重分页，
-    校验 ZIP 完整后再原子替换目标文件，失败绝不破坏原排版结果。
-    返回 (成功与否, 失败原因)。
-    """
-    import pythoncom
-    import win32com.client
-
-    if bridge.is_cancelled():
-        raise InterruptedError("任务已由用户中止")
-
-    work_copy = docx_path.with_name(f"{docx_path.stem}.comtmp.docx")
-    word = None
-    doc = None
-    pythoncom.CoInitialize()
-    try:
-        shutil.copy2(docx_path, work_copy)
-        try:
-            word, prog_id = com_office.dispatch_word_app(win32com.client.DispatchEx)
-        except Exception:
-            return False, "unavailable"
-
+            self._unavailable = True
+            raise RuntimeError(
+                "未能启动本机 Microsoft Word / WPS，无法升级旧版 .doc 文档（请安装 Office/WPS 或先将文件另存为 .docx）"
+            ) from exc
         if prog_id == "Word.Application":
             word.AutomationSecurity = 3
         else:
@@ -1551,6 +1696,146 @@ def _refresh_docx_fields_com(docx_path: Path) -> Tuple[bool, str]:
                 setattr(word, attr, val)
             except Exception:
                 pass
+        self.word = word
+        self.prog_id = prog_id
+        return self.word, self.prog_id
+
+    def reset_instance(self) -> None:
+        if self.word is not None:
+            try:
+                self.word.Quit(0)
+            except Exception:
+                pass
+            self.word = None
+            gc.collect()
+
+    def close(self) -> None:
+        self.reset_instance()
+        if self._com_initialized:
+            try:
+                import pythoncom
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+            self._com_initialized = False
+
+
+def _upgrade_legacy_doc_to_docx(
+    doc_path: Path,
+    dst_docx: Path,
+    word_session: Optional[_BatchWordComSession] = None,
+) -> None:
+    """使用 Word / WPS COM（强制禁用宏 + 虚拟密码防弹窗死锁 + 只读打开）将旧版 .doc 升级到临时 .docx。"""
+    import pythoncom
+    import pywintypes
+    import win32com.client
+
+    if bridge.is_cancelled():
+        raise InterruptedError("任务已由用户中止")
+
+    own_session = word_session is None
+    word = None
+    doc = None
+    prog_id = "Word.Application"
+    if own_session:
+        pythoncom.CoInitialize()
+    try:
+        if own_session:
+            try:
+                word, prog_id = com_office.dispatch_word_app(win32com.client.DispatchEx)
+            except Exception as exc:
+                raise RuntimeError("未能启动本机 Microsoft Word / WPS，无法升级旧版 .doc 文档（请安装 Office/WPS 或先将文件另存为 .docx）") from exc
+            if prog_id == "Word.Application":
+                word.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
+            else:
+                try:
+                    word.AutomationSecurity = 3
+                except Exception:
+                    pass
+            for attr, val in (("Visible", False), ("DisplayAlerts", 0)):
+                try:
+                    setattr(word, attr, val)
+                except Exception:
+                    pass
+        else:
+            word, prog_id = word_session.ensure_word()
+        try:
+            doc = com_office.open_word_document(word, str(doc_path.resolve()), read_only=True, prog_id=prog_id)
+            if bridge.is_cancelled():
+                raise InterruptedError("任务已由用户中止")
+            doc.SaveAs(str(dst_docx.resolve()), FileFormat=16)  # wdFormatXMLDocument
+            doc.Close(0)
+            doc = None
+        except pywintypes.com_error as exc:
+            if not own_session:
+                word_session.reset_instance()
+            raise RuntimeError("旧版 .doc 打开或转换失败（可能受密码保护、文件损坏或 Word/WPS 处于弹窗状态）") from exc
+    finally:
+        if doc is not None:
+            try:
+                doc.Close(0)
+            except Exception:
+                pass
+            doc = None
+        if own_session:
+            if word is not None:
+                try:
+                    word.Quit(0)  # wdDoNotSaveChanges
+                except Exception:
+                    pass
+                word = None
+            gc.collect()
+            pythoncom.CoUninitialize()
+
+
+def _refresh_docx_fields_com(
+    docx_path: Path,
+    word_session: Optional[_BatchWordComSession] = None,
+) -> Tuple[bool, str]:
+    """
+    通过 Word / WPS COM 在独立临时副本上刷新目录、图表目录及全部域并重分页，
+    校验 ZIP 完整后再原子替换目标文件，失败绝不破坏原排版结果。
+    返回 (成功与否, 失败原因)。
+    """
+    import pythoncom
+    import pywintypes
+    import win32com.client
+
+    if bridge.is_cancelled():
+        raise InterruptedError("任务已由用户中止")
+
+    work_copy = docx_path.with_name(f"{docx_path.stem}.comtmp.docx")
+    own_session = word_session is None
+    word = None
+    doc = None
+    prog_id = "Word.Application"
+    if own_session:
+        pythoncom.CoInitialize()
+    try:
+        shutil.copy2(docx_path, work_copy)
+        if own_session:
+            try:
+                word, prog_id = com_office.dispatch_word_app(win32com.client.DispatchEx)
+            except Exception:
+                return False, "unavailable"
+
+            if prog_id == "Word.Application":
+                word.AutomationSecurity = 3
+            else:
+                try:
+                    word.AutomationSecurity = 3
+                except Exception:
+                    pass
+            for attr, val in (("Visible", False), ("DisplayAlerts", 0)):
+                try:
+                    setattr(word, attr, val)
+                except Exception:
+                    pass
+        else:
+            try:
+                word, prog_id = word_session.ensure_word()
+            except Exception:
+                return False, "unavailable"
 
         doc = com_office.open_word_document(word, str(work_copy.resolve()), read_only=False, prog_id=prog_id)
         if bridge.is_cancelled():
@@ -1602,9 +1887,10 @@ def _refresh_docx_fields_com(docx_path: Path) -> Tuple[bool, str]:
         doc.Save()
         doc.Close(0)
         doc = None
-        word.Quit(0)
-        word = None
-        gc.collect()
+        if own_session:
+            word.Quit(0)
+            word = None
+            gc.collect()
 
         if work_copy.is_file() and work_copy.stat().st_size > 1024 and zipfile.is_zipfile(str(work_copy)):
             os.replace(str(work_copy), str(docx_path))
@@ -1612,6 +1898,10 @@ def _refresh_docx_fields_com(docx_path: Path) -> Tuple[bool, str]:
         return False, "error"
     except InterruptedError:
         raise
+    except pywintypes.com_error as exc:
+        if not own_session:
+            word_session.reset_instance()
+        return False, str(exc)
     except Exception as exc:
         return False, str(exc)
     finally:
@@ -1621,14 +1911,15 @@ def _refresh_docx_fields_com(docx_path: Path) -> Tuple[bool, str]:
             except Exception:
                 pass
             doc = None
-        if word is not None:
-            try:
-                word.Quit(0)
-            except Exception:
-                pass
-            word = None
-        gc.collect()
-        pythoncom.CoUninitialize()
+        if own_session:
+            if word is not None:
+                try:
+                    word.Quit(0)
+                except Exception:
+                    pass
+                word = None
+            gc.collect()
+            pythoncom.CoUninitialize()
         try:
             if work_copy.exists():
                 work_copy.unlink()
@@ -1710,7 +2001,7 @@ def _build_body_section_width_map(doc) -> Dict[Any, int]:
 
 def _apply_table_layout_rules(tbl, tables_cfg: Dict[str, Any], usable_twips: int) -> None:
     """对表格应用标书级排版规则（严格遵循 ECMA-376，仅操作当前表的直接行列，绝不污染嵌套表或合并单元格）。"""
-    tbl_el = tbl._tbl
+    tbl_el = getattr(tbl, "_tbl", tbl)
     direct_trs = tbl_el.findall(qn("w:tr"))
     if tables_cfg.get("autofit_width"):
         tblPr = _get_or_create_child(tbl_el, "w:tblPr", insert_first=True)
@@ -2041,13 +2332,15 @@ def _apply_header_footer(doc, hf_cfg: Dict[str, Any]) -> bool:
                 if pn_fmt != "none" and sec.first_page_footer is not None:
                     _clear_header_footer_element(sec.first_page_footer)
 
-        if hdr_text and (s_idx == 0 or not sec.header.is_linked_to_previous):
-            _write_header_content(sec.header, hdr_text, hdr_align)
+        if hdr_text:
+            if s_idx == 0 or not sec.header.is_linked_to_previous:
+                _write_header_content(sec.header, hdr_text, hdr_align)
             if use_even and (s_idx == 0 or not sec.even_page_header.is_linked_to_previous):
                 _write_header_content(sec.even_page_header, hdr_text, hdr_align)
 
-        if pn_fmt != "none" and (s_idx == 0 or not sec.footer.is_linked_to_previous):
-            _write_footer_page_number(sec.footer, pn_fmt)
+        if pn_fmt != "none":
+            if s_idx == 0 or not sec.footer.is_linked_to_previous:
+                _write_footer_page_number(sec.footer, pn_fmt)
             if use_even and (s_idx == 0 or not sec.even_page_footer.is_linked_to_previous):
                 _write_footer_page_number(sec.even_page_footer, pn_fmt)
 
@@ -2076,8 +2369,9 @@ def _format_single_docx(src_docx: Path, dst_docx: Path, cfg: Dict[str, Any]) -> 
 
     n_root = _get_numbering_root(doc)
     num_to_abstract, style_to_ilvl = _build_numbering_lookups(n_root)
+    style_cache = _StyleCache(doc)
     all_body_paras = list(doc.paragraphs)
-    toc_els = _compute_toc_paragraph_set(all_body_paras)
+    toc_els = _compute_toc_paragraph_set(all_body_paras, style_cache=style_cache)
 
     heading_counts: Dict[int, int] = {i: 0 for i in range(1, 7)}
     fake_promoted = 0
@@ -2089,17 +2383,21 @@ def _format_single_docx(src_docx: Path, dst_docx: Path, cfg: Dict[str, Any]) -> 
     for para in all_body_paras:
         if bridge.is_cancelled():
             raise InterruptedError("任务已由用户中止")
-        num_key = _extract_para_num_key(para, num_to_abstract, style_to_ilvl)
+        num_key = (
+            _extract_para_num_key(para, num_to_abstract, style_to_ilvl, style_cache=style_cache)
+            if n_root is not None
+            else None
+        )
         raw_txt = _extract_visible_para_text(para._element).strip()
         if not raw_txt:
             if num_key is not None:
                 non_heading_num_usage.add(num_key)
             continue
 
-        lvl = _get_true_outline_level(para, toc_els=toc_els)
+        lvl = _get_true_outline_level(para, toc_els=toc_els, style_cache=style_cache)
         is_fake = False
         if lvl is None and detect_fake:
-            lvl = _detect_fake_heading_level(para, toc_els=toc_els)
+            lvl = _detect_fake_heading_level(para, toc_els=toc_els, style_cache=style_cache)
             is_fake = lvl is not None
 
         if lvl is not None and 1 <= lvl <= 6:
@@ -2191,40 +2489,49 @@ def _format_single_docx(src_docx: Path, dst_docx: Path, cfg: Dict[str, Any]) -> 
                 )
                 body_count += 1
 
-    # 遍历所有表格（含嵌套表格）：始终登记表格内列表编号防止误同步，启用 tables 时同步规整表格字体与标书级布局
+    # 遍历所有表格（含嵌套表格）：直读底层 <w:tr>/<w:tc> 避免 row.cells 网格重建慢速与孤儿首行 <w:vMerge/> 崩溃
     width_map = _build_body_section_width_map(doc)
     table_layout_count = 0
+    tr_tag = qn("w:tr")
+    tc_tag = qn("w:tc")
+    p_tag = qn("w:p")
+    tbl_tag = qn("w:tbl")
+    tcpr_tag = qn("w:tcPr")
+    tcw_tag = qn("w:tcW")
+    w_type_attr = qn("w:type")
+    w_w_attr = qn("w:w")
+    has_numbering = n_root is not None
+    need_table_walk = tables_cfg["enabled"] or has_numbering
 
-    def _walk_tables(tbl_list, parent_usable_twips: Optional[int] = None):
+    def _walk_table_elements(tbl_els, parent_usable_twips: Optional[int] = None):
         nonlocal table_para_count, table_layout_count
-        for tbl in tbl_list:
+        for tbl_el in tbl_els:
             if bridge.is_cancelled():
                 raise InterruptedError("任务已由用户中止")
-            usable_twips = parent_usable_twips if parent_usable_twips is not None else width_map.get(tbl._tbl, 9026)
+            usable_twips = parent_usable_twips if parent_usable_twips is not None else width_map.get(tbl_el, 9026)
             if tables_cfg["enabled"] and (
                 tables_cfg.get("repeat_header")
                 or tables_cfg.get("prevent_row_split")
                 or tables_cfg.get("autofit_width")
             ):
-                _apply_table_layout_rules(tbl, tables_cfg, usable_twips)
+                _apply_table_layout_rules(tbl_el, tables_cfg, usable_twips)
                 table_layout_count += 1
             seen_cells = set()
-            for row_idx, row in enumerate(tbl.rows):
+            for row_idx, tr in enumerate(tbl_el.findall(tr_tag)):
                 is_hdr = row_idx == 0 and tables_cfg["bold_header"]
-                for cell in row.cells:
-                    tc = cell._tc
+                for tc in tr.findall(tc_tag):
                     if tc in seen_cells:
                         continue
                     seen_cells.add(tc)
-                    for para in cell.paragraphs:
-                        t_num = _extract_para_num_key(para, num_to_abstract, style_to_ilvl)
-                        if t_num is not None:
-                            non_heading_num_usage.add(t_num)
+                    for p_el in tc.findall(p_tag):
+                        if has_numbering:
+                            t_num = _extract_para_num_key(p_el, num_to_abstract, style_to_ilvl, style_cache=style_cache)
+                            if t_num is not None:
+                                non_heading_num_usage.add(t_num)
                         if not tables_cfg["enabled"]:
                             continue
-                        if not _extract_visible_para_text(para._element).strip():
+                        if not _extract_visible_para_text(p_el).strip():
                             continue
-                        p_el = para._element
                         pPr = _get_or_create_child(p_el, "w:pPr", insert_first=True)
                         p_rPr = _get_or_create_child(pPr, "w:rPr", rank_map=_PPR_RANK)
                         _apply_rpr_style(
@@ -2246,21 +2553,24 @@ def _format_single_docx(src_docx: Path, dst_docx: Path, cfg: Dict[str, Any]) -> 
                             tables_cfg["color"],
                         )
                         table_para_count += 1
-                    if cell.tables:
+                    sub_tbls = tc.findall(tbl_tag)
+                    if sub_tbls:
                         cell_usable = usable_twips
-                        tcPr = tc.find(qn("w:tcPr"))
-                        tcW = tcPr.find(qn("w:tcW")) if tcPr is not None else None
-                        if tcW is not None and (tcW.get(qn("w:type")) or "dxa").lower() == "dxa":
+                        tcPr = tc.find(tcpr_tag)
+                        tcW = tcPr.find(tcw_tag) if tcPr is not None else None
+                        if tcW is not None and (tcW.get(w_type_attr) or "dxa").lower() == "dxa":
                             try:
-                                cw = int(tcW.get(qn("w:w")) or 0)
+                                cw = int(tcW.get(w_w_attr) or 0)
                                 if cw > 480:
                                     cell_usable = min(usable_twips, max(480, cw - 220))
                             except ValueError:
                                 pass
-                        _walk_tables(cell.tables, parent_usable_twips=cell_usable)
+                        _walk_table_elements(sub_tbls, parent_usable_twips=cell_usable)
 
-    if doc.tables:
-        _walk_tables(doc.tables)
+    if need_table_walk and doc.element.body is not None:
+        top_tbls = doc.element.body.findall(tbl_tag)
+        if top_tbls:
+            _walk_table_elements(top_tbls)
 
     images_resized = _format_document_images(doc, cfg.get("images", {}), width_map)
     hf_applied = _apply_header_footer(doc, cfg.get("header_footer", {}))
@@ -2345,8 +2655,9 @@ def preview_word_format(target_path: str, detect_fake_headings: bool = False) ->
     try:
         doc = _open_docx_document(sample_file)
         detect_fake = _parse_bool(detect_fake_headings, False)
+        style_cache = _StyleCache(doc)
         all_paras = list(doc.paragraphs)
-        toc_els = _compute_toc_paragraph_set(all_paras)
+        toc_els = _compute_toc_paragraph_set(all_paras, style_cache=style_cache)
         counts: Dict[str, int] = {str(i): 0 for i in range(1, 7)}
         fake_count = 0
         body_paras = 0
@@ -2356,10 +2667,10 @@ def preview_word_format(target_path: str, detect_fake_headings: bool = False) ->
             txt = re.sub(r"\s+", " ", _extract_visible_para_text(para._element).strip())
             if not txt:
                 continue
-            lvl = _get_true_outline_level(para, toc_els=toc_els)
+            lvl = _get_true_outline_level(para, toc_els=toc_els, style_cache=style_cache)
             is_fake = False
             if lvl is None and detect_fake:
-                lvl = _detect_fake_heading_level(para, toc_els=toc_els)
+                lvl = _detect_fake_heading_level(para, toc_els=toc_els, style_cache=style_cache)
                 is_fake = lvl is not None
             if lvl is not None and 1 <= lvl <= 6:
                 counts[str(lvl)] += 1
@@ -2447,6 +2758,7 @@ def run_word_format(target_path: str, config: Optional[Dict[str, Any]] = None) -
     last_published: Optional[Path] = None
     batch_out_dir: Optional[Path] = None
 
+    com_session: Optional[_BatchWordComSession] = _BatchWordComSession() if len(targets) > 1 else None
     try:
         with tempfile.TemporaryDirectory(prefix=".wfmt_", dir=str(tmp_base), ignore_cleanup_errors=True) as tmp_root:
             tmp_dir = Path(tmp_root)
@@ -2466,14 +2778,20 @@ def run_word_format(target_path: str, config: Optional[Dict[str, Any]] = None) -
                     if item.suffix.lower() == ".doc":
                         bridge.update_terminal("  ├─ 检测到旧版 .doc，正在经 Word COM 安全升级为 .docx...")
                         upgraded = tmp_dir / f"up_{idx:03d}.docx"
-                        _upgrade_legacy_doc_to_docx(item, upgraded)
+                        if com_session is not None:
+                            _upgrade_legacy_doc_to_docx(item, upgraded, word_session=com_session)
+                        else:
+                            _upgrade_legacy_doc_to_docx(item, upgraded)
                         work_src = upgraded
 
                     staged_out = tmp_dir / f"out_{idx:03d}.docx"
                     stats = _format_single_docx(work_src, staged_out, cfg)
                     if cfg["update_fields"]:
                         bridge.update_terminal("  ├─ 正在调用 Word / WPS 刷新目录与全部域...")
-                        ok_ref, ref_reason = _refresh_docx_fields_com(staged_out)
+                        if com_session is not None:
+                            ok_ref, ref_reason = _refresh_docx_fields_com(staged_out, word_session=com_session)
+                        else:
+                            ok_ref, ref_reason = _refresh_docx_fields_com(staged_out)
                         if not ok_ref:
                             if ref_reason == "unavailable":
                                 bridge.update_terminal("  ├─ [!] 未检测到可用 Word / WPS COM，跳过自动刷新目录（样式规整已保留）")
@@ -2523,6 +2841,9 @@ def run_word_format(target_path: str, config: Optional[Dict[str, Any]] = None) -
                 bridge.update_progress(idx, len(targets), f"已完成 {idx}/{len(targets)}")
     except Exception as exc:
         return {"status": "error", "msg": str(exc)}
+    finally:
+        if com_session is not None:
+            com_session.close()
 
     if succeeded == 0:
         return {"status": "error", "msg": f"全部排版失败：{failed[0] if failed else '未知错误'}"}

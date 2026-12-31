@@ -334,6 +334,12 @@ def _extract_relative_candidate(
         return None, 0, "skip"
 
     # 2) target_folder 留空（相对 PDF 同级目录）
+    # 以 ./ 开头的同级相对路径直接保留子目录结构（不按 Path.cwd() 误解析）
+    if norm.startswith("./") and not (is_file_uri or is_win_drive or is_posix_drive or is_unc):
+        if all(seg != ".." for seg in raw_parts):
+            return "/".join(raw_parts), page_idx, "ok"
+        return None, 0, "skip"
+
     if is_local_hint:
         # 尝试相对于 search_base_dir 计算相对路径（若真实落在该目录下）
         if search_base_dir is not None:

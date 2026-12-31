@@ -199,16 +199,24 @@ def ocr_image_file(image_path: str, progress_callback=None) -> str:
         _INV_LOGGER.warning("Invoice OCR image failed (%s): %s", image_path, exc)
         return ""
 
-def find_exact_pair_sum(numbers, target, tolerance=0.03):
+def find_exact_pair_sum(numbers, target, tolerance=0.03, expected_rate=None):
+    """在候选金额中查找满足 (不含税金额 + 税额 ≈ 价税合计) 且符合法定税率比例的唯一组合，防多明细项误凑假税额。"""
     candidates = sorted([n for n in numbers if 0.05 < n < target], reverse=True)
     for i in range(len(candidates)):
         val_a = candidates[i]
         target_b = target - val_a
         for j in range(len(candidates)):
-            if i == j: continue
+            if i == j:
+                continue
             val_b = candidates[j]
             if abs(val_b - target_b) <= tolerance:
-                return max(val_a, val_b), min(val_a, val_b)
+                pre, tax = max(val_a, val_b), min(val_a, val_b)
+                calc_rate = calculate_rate_from_amounts(pre, tax)
+                if calc_rate is None:
+                    continue
+                if expected_rate is not None and abs(calc_rate - expected_rate) > 0.005:
+                    continue
+                return pre, tax
     return None, None
 
 def find_subset_sum(numbers, target, tolerance=0.05):
@@ -320,26 +328,57 @@ def get_info_strict_code(full_text: str):
                 pre_tax_val = tax_val = None
 
         if pre_tax_val is None or tax_val is None:
-            found_pre, found_tax = find_exact_pair_sum(floats, total_val)
-            if found_pre:
-                final_pre_tax, final_tax = found_pre, found_tax
-                calc_rate = calculate_rate_from_amounts(final_pre_tax, final_tax)
-                if calc_rate is not None:
-                    final_rate_str = f"{int(calc_rate * 100)}%" if calc_rate > 0 else "免税"
-            elif ocr_rate is not None:
-                target_pre_tax = total_val / (1 + ocr_rate) if (1 + ocr_rate) != 0 else 0.0
-                found_sum = find_subset_sum(floats, target_pre_tax)
-                if found_sum:
-                    final_pre_tax = found_sum
-                    final_tax = total_val - final_pre_tax
-                else:
-                    final_pre_tax = target_pre_tax
-                    final_tax = total_val - final_pre_tax
+            # 免税发票（ocr_rate == 0.0）优先直接确定不含税金额=价税合计、税额=0，严禁被多行明细拼凑出假税额
+            if ocr_rate == 0.0:
+                final_pre_tax = total_val
+                final_tax = 0.0
+                final_rate_str = "免税"
+            else:
+                found_pre, found_tax = find_exact_pair_sum(floats, total_val, expected_rate=ocr_rate)
+                if found_pre:
+                    final_pre_tax, final_tax = found_pre, found_tax
+                    calc_rate = calculate_rate_from_amounts(final_pre_tax, final_tax)
+                    if calc_rate is not None:
+                        final_rate_str = f"{int(calc_rate * 100)}%" if calc_rate > 0 else "免税"
+                elif ocr_rate is not None:
+                    target_pre_tax = total_val / (1 + ocr_rate) if (1 + ocr_rate) != 0 else 0.0
+                    found_sum = find_subset_sum(floats, target_pre_tax)
+                    if found_sum:
+                        final_pre_tax = found_sum
+                        final_tax = total_val - final_pre_tax
+                    else:
+                        final_pre_tax = target_pre_tax
+                        final_tax = total_val - final_pre_tax
 
     def fmt(val): return "{:.2f}".format(amount_sign * val) if val is not None else ""
     return (invoice_code, invoice_num, invoice_date, final_rate_str, fmt(final_pre_tax), fmt(final_tax), fmt(total_val) if total_match or total_val else "")
 
 def extract_text_from_pdf(file_path: str, progress_callback=None) -> str:
+    # 极速路径：优先使用已加载的 PyMuPDF 提取电子发票文字（比 pdfplumber 快 5x~30x）；
+    # 仅在字数不足或核心字段（号码/金额/合计）缺失时自动回退 pdfplumber 精细排版提取。
+    fitz_text = ""
+    try:
+        with fitz.open(file_path) as doc:
+            if not getattr(doc, "needs_pass", False):
+                total = min(doc.page_count, 3)
+                parts = []
+                for i in range(total):
+                    if bridge.is_cancelled():
+                        return ""
+                    if progress_callback:
+                        progress_callback("PDF \u6587\u672c\u63d0\u53d6", i + 1, total)
+                    t = doc[i].get_text("text") or ""
+                    if t:
+                        parts.append(t)
+                fitz_text = "\n".join(parts)
+    except Exception:
+        fitz_text = ""
+
+    if len(clean_text(fitz_text)) >= 30:
+        _code, _num, _dt, _rt, _pre, _tx, _tot = get_info_strict_code(fitz_text)
+        if _num and _tot and _pre:
+            return fitz_text
+
     text_parts = []
     try:
         with pdfplumber.open(file_path) as pdf:
@@ -355,7 +394,8 @@ def extract_text_from_pdf(file_path: str, progress_callback=None) -> str:
     except Exception:
         pass
 
-    full_text = "\n".join(text_parts)
+    plumber_text = "\n".join(text_parts)
+    full_text = plumber_text if len(clean_text(plumber_text)) >= len(clean_text(fitz_text)) else fitz_text
     if len(clean_text(full_text)) >= 30:
         return full_text
 
@@ -453,6 +493,9 @@ def run_invoice(path, recursive):
                 state.update({"stage": "\u89e3\u6790\u53d1\u7968\u5b57\u6bb5", "current": idx, "total": len(valid)})
             finally:
                 _stop_heartbeat(stop_event, heartbeat_thread)
+
+            if bridge.is_cancelled():
+                return {"status": "cancelled", "msg": f"任务已中止（已扫描 {idx - 1}/{len(valid)} 张发票）"}
             
             if not full_text or len(clean_text(full_text)) < 10:
                 error_list.append(f"{f.name}\t提取文本失败")
@@ -475,6 +518,9 @@ def run_invoice(path, recursive):
                 "税额": to_float(tax_str), "价税合计": to_float(total_str)
             })
             bridge.update_progress(idx, len(valid), f"已完成发票扫描 ({idx}/{len(valid)})")
+
+        if bridge.is_cancelled():
+            return {"status": "cancelled", "msg": f"任务已中止（已扫描 {len(data_list)}/{len(valid)} 张发票）"}
 
         if not data_list: return {"status": "error", "msg": "未提取到任何有效数据"}
 

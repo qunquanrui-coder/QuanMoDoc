@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
+import bisect
 import bridge
 import difflib
 import threading
 import time
 import tempfile
-import pandas as pd
 from pathlib import Path
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Font, Alignment, PatternFill
 from openpyxl.utils import get_column_letter
@@ -51,55 +51,132 @@ def _stop_heartbeat(stop_event, thread):
         pass
 
 
+_MC_FALLBACK_TAG = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+
+
+def _extract_docx_para_text(p_el, qn_fn) -> str:
+    """提取段落可见文本：完整涵盖 <w:ins>/<w:moveTo>/<w:sdt>/<w:hyperlink>/<w:fldSimple>，跳过删除修订、域指令与 mc:Fallback。"""
+    parts = []
+    t_tag = qn_fn("w:t")
+    tab_tag = qn_fn("w:tab")
+    br_tags = {qn_fn("w:br"), qn_fn("w:cr")}
+    r_tag = qn_fn("w:r")
+    instr_tag = qn_fn("w:instrText")
+    skip_tags = {qn_fn("w:del"), qn_fn("w:moveFrom"), qn_fn("w:txbxContent"), qn_fn("w:pPr"), _MC_FALLBACK_TAG}
+
+    def _walk(node, depth: int = 0):
+        if depth > 16:
+            return
+        for ch in list(node):
+            tag = ch.tag
+            if tag in skip_tags:
+                continue
+            if tag == r_tag:
+                if ch.find(instr_tag) is not None:
+                    continue
+                for sub in list(ch):
+                    st = sub.tag
+                    if st == t_tag and sub.text:
+                        parts.append(sub.text)
+                    elif st == tab_tag:
+                        parts.append("\t")
+                    elif st in br_tags:
+                        parts.append("\n")
+            else:
+                _walk(ch, depth + 1)
+
+    _walk(p_el)
+    return "".join(parts)
+
+
+def _iter_txbx_no_fallback(root, qn_fn):
+    txbx_tag = qn_fn("w:txbxContent")
+
+    def _walk(node):
+        for ch in list(node):
+            if ch.tag == _MC_FALLBACK_TAG:
+                continue
+            if ch.tag == txbx_tag:
+                yield ch
+            else:
+                yield from _walk(ch)
+
+    if root is not None:
+        yield from _walk(root)
+
+
 def _read_docx_lines(path: Path, progress=None):
+    """
+    提取 Word 文档文本序列，返回 [(位置标签, 纯文本), ...]。
+    位置标签保存在元组首项（不拼入待比对文本），避免表格插入 1 行导致后续 50 行连环误报 replace；
+    直读 <w:tr>/<w:tc> 避免孤儿首行 <w:vMerge/> 崩溃，并完整覆盖 <w:ins>/<w:sdt>/<w:txbxContent>。
+    """
+    from docx.oxml.ns import qn
+
     d = docx.Document(str(path))
     lines = []
-    from docx.oxml.table import CT_Tbl
-    from docx.oxml.text.paragraph import CT_P
-    from docx.table import Table
-    from docx.text.paragraph import Paragraph
+    p_tag = qn("w:p")
+    tbl_tag = qn("w:tbl")
+    tr_tag = qn("w:tr")
+    tc_tag = qn("w:tc")
+    sdt_tag = qn("w:sdt")
+    sdt_content_tag = qn("w:sdtContent")
 
-    def read_blocks(container, element, location=""):
+    def read_blocks(element, location="", depth: int = 0):
+        if element is None or depth > 14:
+            return
         table_no = 0
-        for child in element.iterchildren():
-            if isinstance(child, CT_P):
-                value = (Paragraph(child, container).text or "").strip()
+        for child in list(element):
+            tag = child.tag
+            if tag == p_tag:
+                value = _extract_docx_para_text(child, qn).strip()
                 if value:
-                    lines.append((len(lines) + 1, f"{location}{value}"))
-            elif isinstance(child, CT_Tbl):
+                    lines.append((location, value))
+            elif tag == tbl_tag:
                 table_no += 1
-                table = Table(child, container)
                 seen_tcs = set()
-                for row_no, row in enumerate(table.rows, 1):
-                    for col_no, cell in enumerate(row.cells, 1):
-                        tc = cell._tc
+                for row_no, tr in enumerate(child.findall(tr_tag), 1):
+                    for col_no, tc in enumerate(tr.findall(tc_tag), 1):
                         if tc in seen_tcs:
                             continue
                         seen_tcs.add(tc)
-                        label = f"{location}表格{table_no}第{row_no}行第{col_no}列："
-                        read_blocks(cell, cell._tc, label)
-            if progress and len(lines) and len(lines) % 200 == 0:
-                progress("读取 Word 段落与表格", len(lines), None)
+                        prefix = f"{location}-" if location else ""
+                        label = f"{prefix}表格{table_no}第{row_no}行第{col_no}列"
+                        read_blocks(tc, label, depth + 1)
+            elif tag == sdt_tag:
+                sc = child.find(sdt_content_tag)
+                if sc is not None:
+                    read_blocks(sc, location, depth + 1)
+            if len(lines) and len(lines) % 200 == 0:
+                if bridge.is_cancelled():
+                    raise InterruptedError("比对任务已由用户中止")
+                if progress:
+                    progress("读取 Word 段落与表格", len(lines), None)
 
-    read_blocks(d, d.element.body)
+    read_blocks(d.element.body, "")
+
+    # 提取正文文本框（跳过 mc:Fallback 防重复）
+    if d.element.body is not None:
+        for tb_idx, txbx in enumerate(_iter_txbx_no_fallback(d.element.body, qn), 1):
+            read_blocks(txbx, f"文本框{tb_idx}")
 
     # 仅追加当前节生效的页眉/页脚文本（尊重 different_first_page 与 odd_and_even_pages，避免误读隐藏旧 XML）
     seen_hf = set()
     use_even = bool(getattr(d.settings, "odd_and_even_pages_header_footer", False))
     for s_idx, sec in enumerate(d.sections, 1):
         hf_pairs = [
-            (f"第{s_idx}节页眉：", sec.header),
-            (f"第{s_idx}节页脚：", sec.footer),
+            (f"第{s_idx}节页眉", sec.header),
+            (f"第{s_idx}节页脚", sec.footer),
         ]
         if getattr(sec, "different_first_page_header_footer", False):
             hf_pairs.extend([
-                (f"第{s_idx}节首页页眉：", sec.first_page_header),
-                (f"第{s_idx}节首页页脚：", sec.first_page_footer),
+                (f"第{s_idx}节首页页眉", sec.first_page_header),
+                (f"第{s_idx}节首页页脚", sec.first_page_footer),
             ])
         if use_even:
             hf_pairs.extend([
-                (f"第{s_idx}节偶数页眉：", sec.even_page_header),
-                (f"第{s_idx}节偶数页脚：", sec.even_page_footer),
+                (f"第{s_idx}节偶数页眉", sec.even_page_header),
+                (f"第{s_idx}节偶数页脚", sec.even_page_footer),
             ])
         for hf_lbl, hf in hf_pairs:
             if hf is None:
@@ -108,7 +185,9 @@ def _read_docx_lines(path: Path, progress=None):
             if hf_el is None or hf_el in seen_hf:
                 continue
             seen_hf.add(hf_el)
-            read_blocks(hf, hf_el, hf_lbl)
+            read_blocks(hf_el, hf_lbl)
+            for tb_idx, txbx in enumerate(_iter_txbx_no_fallback(hf_el, qn), 1):
+                read_blocks(txbx, f"{hf_lbl}-文本框{tb_idx}")
 
     return lines
 
@@ -161,14 +240,129 @@ def _format_pdf_page_span(items, start_idx: int, end_idx: int) -> str:
     return f"第{p_min}页" if p_min == p_max else f"第{p_min}-{p_max}页"
 
 
+def _patience_anchors(a, a_lo: int, a_hi: int, b, b_lo: int, b_hi: int):
+    """在区间 a[a_lo:a_hi] 与 b[b_lo:b_hi] 中提取唯一行锚点的最长递增子序列 (O(N log N))。"""
+    a_pos = {}
+    for i in range(a_lo, a_hi):
+        line = a[i]
+        a_pos[line] = -1 if line in a_pos else i
+    b_pos = {}
+    for j in range(b_lo, b_hi):
+        line = b[j]
+        b_pos[line] = -1 if line in b_pos else j
+
+    pairs = []
+    for line, i in a_pos.items():
+        if i >= 0:
+            j = b_pos.get(line, -1)
+            if j >= 0:
+                pairs.append((i, j))
+    if not pairs:
+        return []
+    pairs.sort(key=lambda x: x[0])
+
+    # LIS on j
+    tails_j = []
+    tails_idx = []
+    prev = [-1] * len(pairs)
+    for idx, (_i, j) in enumerate(pairs):
+        pos = bisect.bisect_left(tails_j, j)
+        if pos == len(tails_j):
+            tails_j.append(j)
+            tails_idx.append(idx)
+        else:
+            tails_j[pos] = j
+            tails_idx[pos] = idx
+        if pos > 0:
+            prev[idx] = tails_idx[pos - 1]
+
+    res = []
+    cur = tails_idx[-1]
+    while cur >= 0:
+        res.append(pairs[cur])
+        cur = prev[cur]
+    res.reverse()
+    return res
+
+
+def _compute_diff_opcodes(a, b):
+    """
+    结合首尾裁剪 + Patience 唯一行锚点分治 + SequenceMatcher(autojunk=False)：
+    1) 永不把招投标高频词（如「无偏离」「符合」）当 junk 误合并；
+    2) 在数百页长文档上通过唯一锚点将复杂度压回近线性，避免 O(N^2) 假死。
+    """
+    raw_ops = []
+
+    def _recurse(a_lo: int, a_hi: int, b_lo: int, b_hi: int, depth: int = 0):
+        if bridge.is_cancelled():
+            raise InterruptedError("比对任务已由用户中止")
+        # 1) 剥离公共前缀
+        p_start_a, p_start_b = a_lo, b_lo
+        while a_lo < a_hi and b_lo < b_hi and a[a_lo] == b[b_lo]:
+            a_lo += 1
+            b_lo += 1
+        if a_lo > p_start_a:
+            raw_ops.append(("equal", p_start_a, a_lo, p_start_b, b_lo))
+
+        # 2) 剥离公共后缀
+        s_end_a, s_end_b = a_hi, b_hi
+        while a_hi > a_lo and b_hi > b_lo and a[a_hi - 1] == b[b_hi - 1]:
+            a_hi -= 1
+            b_hi -= 1
+        suffix_len = s_end_a - a_hi
+
+        if a_lo == a_hi and b_lo == b_hi:
+            pass
+        elif a_lo == a_hi:
+            raw_ops.append(("insert", a_lo, a_hi, b_lo, b_hi))
+        elif b_lo == b_hi:
+            raw_ops.append(("delete", a_lo, a_hi, b_lo, b_hi))
+        else:
+            anchors = _patience_anchors(a, a_lo, a_hi, b, b_lo, b_hi) if (max(a_hi - a_lo, b_hi - b_lo) > 64 and depth < 32) else []
+            if anchors:
+                cur_a, cur_b = a_lo, b_lo
+                for ai, bj in anchors:
+                    if cur_a < ai or cur_b < bj:
+                        _recurse(cur_a, ai, cur_b, bj, depth + 1)
+                    raw_ops.append(("equal", ai, ai + 1, bj, bj + 1))
+                    cur_a, cur_b = ai + 1, bj + 1
+                if cur_a < a_hi or cur_b < b_hi:
+                    _recurse(cur_a, a_hi, cur_b, b_hi, depth + 1)
+            else:
+                sm = difflib.SequenceMatcher(None, a[a_lo:a_hi], b[b_lo:b_hi], autojunk=False)
+                for tag, i1, i2, j1, j2 in sm.get_opcodes():
+                    raw_ops.append((tag, a_lo + i1, a_lo + i2, b_lo + j1, b_lo + j2))
+
+        if suffix_len > 0:
+            raw_ops.append(("equal", a_hi, s_end_a, b_hi, s_end_b))
+
+    _recurse(0, len(a), 0, len(b))
+
+    # 合并相邻同类 opcode（尤其 equal）
+    merged = []
+    for op in raw_ops:
+        if merged and merged[-1][0] == op[0] and merged[-1][2] == op[1] and merged[-1][4] == op[3]:
+            prev = merged[-1]
+            merged[-1] = (prev[0], prev[1], op[2], prev[3], op[4])
+        else:
+            merged.append(op)
+    return merged
+
+
+def _format_docx_item(item) -> str:
+    loc, text = item
+    if loc and isinstance(loc, str):
+        return f"[{loc}] {text}"
+    return text
+
+
 def _diff_text(a_lines, b_lines, progress=None, pdf_mode: bool = False):
     a = [x[1] for x in a_lines]
     b = [x[1] for x in b_lines]
     if progress:
         progress("比对段落差异", None, None)
-    sm = difflib.SequenceMatcher(a=a, b=b)
+    opcodes = _compute_diff_opcodes(a, b)
     changes = []
-    opcodes = sm.get_opcodes()
     total = len(opcodes)
     for idx, (tag, i1, i2, j1, j2) in enumerate(opcodes, 1):
         if progress and (idx % 100 == 0 or idx == total):
@@ -188,34 +382,37 @@ def _diff_text(a_lines, b_lines, progress=None, pdf_mode: bool = False):
                 "类型": tag,
                 "原段落区间": _format_range(i1, i2),
                 "新段落区间": _format_range(j1, j2),
-                "原内容": "\n".join(a[i1:i2]),
-                "修改后": "\n".join(b[j1:j2]),
+                "原内容": "\n".join(_format_docx_item(a_lines[k]) for k in range(i1, i2)),
+                "修改后": "\n".join(_format_docx_item(b_lines[k]) for k in range(j1, j2)),
             })
     return changes
 
 
-def _write_styled_report(out: Path, df: pd.DataFrame, is_word: bool):
-    if df.empty:
-        if is_word:
-            df = pd.DataFrame([{"类型":"无差异","原段落区间":"","新段落区间":"","原内容":"","修改后":""}])
-        else:
-            df = pd.DataFrame([{"Sheet":"","Cell":"","Old":"","New":"无差异"}])
+def _write_styled_report(out: Path, data, is_word: bool):
+    """直接经 openpyxl 单次写出并着色差异报告（消除 pandas 写盘后再二次重载），并防公式注入。"""
+    if hasattr(data, "to_dict") and hasattr(data, "empty"):
+        rows = [] if data.empty else data.to_dict(orient="records")
     else:
-        df = df.copy()
-        for col in df.columns:
-            df[col] = df[col].map(_sanitize_excel_text)
+        rows = list(data or [])
 
-    with pd.ExcelWriter(out, engine="openpyxl") as w:
-        df.to_excel(w, index=False, sheet_name="差异报告")
+    if is_word:
+        columns = ["类型", "原段落区间", "新段落区间", "原内容", "修改后"]
+        if not rows:
+            rows = [{"类型": "无差异", "原段落区间": "", "新段落区间": "", "原内容": "", "修改后": ""}]
+    else:
+        columns = ["Sheet", "Cell", "Old", "New"]
+        if not rows:
+            rows = [{"Sheet": "", "Cell": "", "Old": "", "New": "无差异"}]
 
-    wb = load_workbook(out)
+    wb = Workbook()
     try:
-        ws = wb["差异报告"]
-        # Source document text is data, even when it starts with '='.
-        for row in ws.iter_rows():
-            for cell in row:
-                if cell.data_type == "f":
-                    cell.data_type = "s"
+        ws = wb.active
+        ws.title = "差异报告"
+        ws.append(columns)
+
+        for item in rows:
+            ws.append([_sanitize_excel_text(item.get(col, "")) for col in columns])
+
         ws.freeze_panes = "A2"
 
         header_fill = PatternFill("solid", fgColor="1F4E79")
@@ -228,7 +425,7 @@ def _write_styled_report(out: Path, df: pd.DataFrame, is_word: bool):
             "无差异": PatternFill("solid", fgColor="E0F2FE"),
         }
 
-        for c in range(1, ws.max_column + 1):
+        for c in range(1, len(columns) + 1):
             cell = ws.cell(1, c)
             cell.fill = header_fill
             cell.font = header_font
@@ -238,9 +435,18 @@ def _write_styled_report(out: Path, df: pd.DataFrame, is_word: bool):
             else:
                 ws.column_dimensions[get_column_letter(c)].width = 18 if c <= 2 else 60
 
+        # Source document text is always literal data, even when starting with '=' / '+' / '-' / '@'.
         for r in range(2, ws.max_row + 1):
-            for c in range(1, ws.max_column + 1):
+            for c in range(1, len(columns) + 1):
                 cell = ws.cell(r, c)
+                val = cell.value
+                if isinstance(val, str):
+                    cell.data_type = "s"
+                    if val and val != "-" and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+                        try:
+                            cell.quotePrefix = True
+                        except Exception:
+                            pass
                 cell.alignment = wrap_top
             if is_word:
                 t_cell = ws.cell(r, 1)
@@ -323,9 +529,9 @@ def run_diff(a_path, b_path, strict):
             changes = _diff_text(a_lines, b_lines, progress, pdf_mode=True)
             out = b.parent / f"{b.stem}_PDF对比报告.xlsx"
             progress("写入对比报告")
-            with tempfile.TemporaryDirectory(prefix=".diff_", dir=str(b.parent)) as tmp_dir:
+            with tempfile.TemporaryDirectory(prefix=".diff_", dir=str(b.parent), ignore_cleanup_errors=True) as tmp_dir:
                 tmp_output = Path(tmp_dir) / out.name
-                _write_styled_report(tmp_output, pd.DataFrame(changes), is_word=True)
+                _write_styled_report(tmp_output, changes, is_word=True)
                 out = publish_output(tmp_output, out)
             return {
                 "status": "success",
@@ -351,9 +557,9 @@ def run_diff(a_path, b_path, strict):
             changes = _diff_text(a_lines, b_lines, progress, pdf_mode=False)
             out = b.parent / f"{b.stem}_Word对比报告.xlsx"
             progress("写入对比报告")
-            with tempfile.TemporaryDirectory(prefix=".diff_", dir=str(b.parent)) as tmp_dir:
+            with tempfile.TemporaryDirectory(prefix=".diff_", dir=str(b.parent), ignore_cleanup_errors=True) as tmp_dir:
                 tmp_output = Path(tmp_dir) / out.name
-                _write_styled_report(tmp_output, pd.DataFrame(changes), is_word=True)
+                _write_styled_report(tmp_output, changes, is_word=True)
                 out = publish_output(tmp_output, out)
             return {
                 "status": "success",
@@ -367,13 +573,27 @@ def run_diff(a_path, b_path, strict):
             bridge.update_terminal("[*] 正在进行 Excel 逐单元格比对...")
             wa = wb = fa = fb = None
             skipped_sheets = []
+
+            def _workbook_has_formula(book) -> bool:
+                for name in book.sheetnames:
+                    ws = book[name]
+                    if not _is_data_worksheet(ws):
+                        continue
+                    cells = getattr(ws, "_cells", None)
+                    if isinstance(cells, dict):
+                        if any(c.data_type == "f" for c in cells.values()):
+                            return True
+                return False
+
             try:
                 progress(f"打开 {a.name}")
-                wa = load_workbook(a, data_only=True)
-                progress(f"打开 {b.name}")
-                wb = load_workbook(b, data_only=True)
                 fa = load_workbook(a, data_only=False)
+                wa = load_workbook(a, data_only=True) if _workbook_has_formula(fa) else fa
+                if bridge.is_cancelled():
+                    return {"status": "cancelled", "msg": "比对任务已由用户中止"}
+                progress(f"打开 {b.name}")
                 fb = load_workbook(b, data_only=False)
+                wb = load_workbook(b, data_only=True) if _workbook_has_formula(fb) else fb
                 changes = []
                 sheets = sorted(set(wa.sheetnames) | set(wb.sheetnames))
                 for sheet_idx, s in enumerate(sheets, 1):
@@ -396,6 +616,8 @@ def run_diff(a_path, b_path, strict):
                         progress(f"扫描工作表 {s}", sheet_idx, len(sheets))
                         total_cells = len(coords)
                         for cell_idx, (r, c) in enumerate(coords, 1):
+                            if cell_idx % 2000 == 0 and bridge.is_cancelled():
+                                return {"status": "cancelled", "msg": "比对任务已由用户中止"}
                             if cell_idx % 5000 == 0 or cell_idx == total_cells:
                                 bridge.update_terminal(f"  └─ Sheet {s}: 已比对 {cell_idx}/{total_cells} 个有效单元格")
                             va = sa_cells[(r, c)].value if (r, c) in sa_cells else None
@@ -424,18 +646,17 @@ def run_diff(a_path, b_path, strict):
                         skipped_sheets.append(f"{s}: {sheet_err}")
                         bridge.update_terminal(f"  └─ ⚠️ 非严格模式跳过异常工作表 {s}: {sheet_err}")
             finally:
-                for book in (wa, wb, fa, fb):
-                    if book is not None:
-                        try:
-                            book.close()
-                        except Exception:
-                            pass
+                for book in {id(x): x for x in (wa, wb, fa, fb) if x is not None}.values():
+                    try:
+                        book.close()
+                    except Exception:
+                        pass
 
             out = b.parent / f"{b.stem}_Excel对比报告.xlsx"
             progress("写入对比报告")
-            with tempfile.TemporaryDirectory(prefix=".diff_", dir=str(b.parent)) as tmp_dir:
+            with tempfile.TemporaryDirectory(prefix=".diff_", dir=str(b.parent), ignore_cleanup_errors=True) as tmp_dir:
                 tmp_output = Path(tmp_dir) / out.name
-                _write_styled_report(tmp_output, pd.DataFrame(changes), is_word=False)
+                _write_styled_report(tmp_output, changes, is_word=False)
                 out = publish_output(tmp_output, out)
             if skipped_sheets:
                 return {

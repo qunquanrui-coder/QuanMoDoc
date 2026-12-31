@@ -90,7 +90,7 @@ def run_word_merge(
         state["stage"] = "创建 Word 进程"
         pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
         com_initialized = True
-        word, _ = com_office.dispatch_word_app(win32.DispatchEx)
+        word, prog_id = com_office.dispatch_word_app(win32.DispatchEx)
         word.Visible = word.ScreenUpdating = False
         word.DisplayAlerts = 0
         try:
@@ -143,12 +143,11 @@ def run_word_merge(
             source_doc = None
             src_abs = str(src.resolve())
             try:
-                source_doc = word.Documents.Open(
+                source_doc = com_office.open_word_document(
+                    word,
                     src_abs,
-                    ConfirmConversions=False,
-                    ReadOnly=True,
-                    Visible=False,
-                    PasswordDocument="",
+                    read_only=True,
+                    prog_id=prog_id,
                 )
             finally:
                 if source_doc is not None:
@@ -168,12 +167,11 @@ def run_word_merge(
 
             if not inserted:
                 try:
-                    source_doc = word.Documents.Open(
+                    source_doc = com_office.open_word_document(
+                        word,
                         src_abs,
-                        ConfirmConversions=False,
-                        ReadOnly=True,
-                        Visible=False,
-                        PasswordDocument="",
+                        read_only=True,
+                        prog_id=prog_id,
                     )
                     for attempt in range(1, 4):
                         try:
@@ -251,7 +249,7 @@ def run_word_merge(
 
         state.update({"stage": "保存合并文档", "current": None, "total": None})
         bridge.update_terminal(f"[*] 正在保存合并文档: {out_name}")
-        with tempfile.TemporaryDirectory(prefix=".word-merge-", dir=root) as tmp_dir:
+        with tempfile.TemporaryDirectory(prefix=".word-merge-", dir=root, ignore_cleanup_errors=True) as tmp_dir:
             staged_output = Path(tmp_dir) / "merged.docx"
             try:
                 merged_doc.SaveAs2(str(staged_output), 16)

@@ -4,7 +4,7 @@ import math
 import re
 import tempfile
 from pathlib import Path, PureWindowsPath
-from typing import Any, Dict, List, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import fitz
 
@@ -96,6 +96,7 @@ def run_pdf_merge(
     add_bookmarks: bool = True,
     rotate_deg: Any = 0,
     pad_even_pages: bool = False,
+    bookmark_titles: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """合并多个 PDF 或文件夹内全部 PDF，自动生成/保留书签，支持统一旋转、双面装订偶数页补白与安全防覆盖输出。"""
     try:
@@ -162,7 +163,12 @@ def run_pdf_merge(
                             page.set_rotation((int(page.rotation or 0) + rot) % 360)
 
                     if add_bookmarks:
-                        merged_toc.append([1, pdf_path.stem, start_page_1based, {"kind": fitz.LINK_GOTO, "page": total_pages}])
+                        custom_title = (
+                            str(bookmark_titles[idx - 1]).strip()
+                            if (bookmark_titles is not None and idx - 1 < len(bookmark_titles) and str(bookmark_titles[idx - 1]).strip())
+                            else pdf_path.stem
+                        )
+                        merged_toc.append([1, custom_title, start_page_1based, {"kind": fitz.LINK_GOTO, "page": total_pages}])
                         # 记录 (源层级, 输出层级) 祖先栈，避免源 TOC 跳级时同级兄弟被错误压成子级阶梯
                         orig_stack: List[Tuple[int, int]] = [(0, 1)]
                         parent_stack: List[Tuple[int, bool]] = [(1, False)]

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-import bridge, tempfile, fitz, os, threading, time
+import bridge, io, tempfile, fitz, os, threading, time
 from pathlib import Path
 from docx import Document
 from docx.shared import Mm
@@ -7,7 +7,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from safe_output import publish_output
 
 def _convert_image_mode(pdf_path, docx_path, dpi, progress_callback, report_page_progress: bool = True):
-    """纯图模式固化逻辑"""
+    """纯图模式固化逻辑（内存流直写 PNG，避免逐页临时磁盘读写）"""
     doc = fitz.open(pdf_path)
     word_doc = Document()
     try:
@@ -16,40 +16,42 @@ def _convert_image_mode(pdf_path, docx_path, dpi, progress_callback, report_page
         total = len(doc)
         if total == 0:
             raise ValueError("PDF 不包含任何页面")
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            section = word_doc.sections[0]
-            section.left_margin = section.right_margin = section.top_margin = section.bottom_margin = Mm(12.7)
-            aw, ah = (section.page_width - Mm(25.4)) * 0.985, (section.page_height - Mm(25.4)) * 0.985
-            
-            # 删除自带的空段落
-            if word_doc.paragraphs: 
-                p0 = word_doc.paragraphs[0]
-                p0._element.getparent().remove(p0._element)
-            
-            for i in range(total):
-                if bridge.is_cancelled():
-                    raise InterruptedError("任务已由用户中止")
-                # 每渲染 2 页发一次心跳进度到前端
-                if i % 2 == 0 or i == total - 1:
-                    progress_callback(f"  └─ 正在固化图片页 {i+1}/{total}...")
-                    if report_page_progress:
-                        bridge.update_progress(i + 1, total, f"固化图片页 {i + 1}/{total}")
-                    
-                pix = doc[i].get_pixmap(matrix=fitz.Matrix(int(dpi)/72, int(dpi)/72), alpha=False)
-                img_p = Path(tmp_dir) / f"{i}.png"
-                pix.save(str(img_p))
-                
-                para = word_doc.add_paragraph()
-                para.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                if i > 0: para.paragraph_format.page_break_before = True 
-                
-                asp = pix.width / max(1, pix.height)
-                fw, fh = aw, aw / asp
-                if fh > ah: fh, fw = ah, ah * asp
-                para.add_run().add_picture(str(img_p), width=fw, height=fh)
-                
-            word_doc.save(str(docx_path))
-    finally: 
+        section = word_doc.sections[0]
+        section.left_margin = section.right_margin = section.top_margin = section.bottom_margin = Mm(12.7)
+        aw, ah = (section.page_width - Mm(25.4)) * 0.985, (section.page_height - Mm(25.4)) * 0.985
+
+        # 删除自带的空段落
+        if word_doc.paragraphs:
+            p0 = word_doc.paragraphs[0]
+            p0._element.getparent().remove(p0._element)
+
+        scale = int(dpi) / 72.0
+        mat = fitz.Matrix(scale, scale)
+        for i in range(total):
+            if bridge.is_cancelled():
+                raise InterruptedError("任务已由用户中止")
+            # 每渲染 2 页发一次心跳进度到前端
+            if i % 2 == 0 or i == total - 1:
+                progress_callback(f"  └─ 正在固化图片页 {i+1}/{total}...")
+                if report_page_progress:
+                    bridge.update_progress(i + 1, total, f"固化图片页 {i + 1}/{total}")
+
+            pix = doc[i].get_pixmap(matrix=mat, alpha=False)
+            png_bytes = pix.tobytes("png")
+
+            para = word_doc.add_paragraph()
+            para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            if i > 0:
+                para.paragraph_format.page_break_before = True
+
+            asp = pix.width / max(1, pix.height)
+            fw, fh = aw, aw / asp
+            if fh > ah:
+                fh, fw = ah, ah * asp
+            para.add_run().add_picture(io.BytesIO(png_bytes), width=fw, height=fh)
+
+        word_doc.save(str(docx_path))
+    finally:
         doc.close()
 
 def _run_editable_mode(f, out, res_container):
@@ -140,7 +142,9 @@ def run_pdf2word(path_str, mode, dpi):
             time.sleep(0.05)
 
             try:
-                with tempfile.TemporaryDirectory(prefix=".pdf2word_", dir=str(f.parent)) as tmp_dir:
+                with tempfile.TemporaryDirectory(
+                    prefix=".pdf2word_", dir=str(f.parent), ignore_cleanup_errors=True
+                ) as tmp_dir:
                     tmp_out = Path(tmp_dir) / desired_out.name
                     res_container = {'status': 'pending', 'msg': ''}
 

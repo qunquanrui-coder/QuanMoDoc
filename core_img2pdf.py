@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-import bridge, io, re, time, threading, img2pdf, os, tempfile
+import bridge, io, math, re, time, threading, img2pdf, os, tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from PIL import Image, ImageOps, ImageSequence
 from safe_output import publish_output
@@ -33,9 +34,24 @@ def _stop_heartbeat(stop_event, thread):
         pass
 
 
-# 透明 PNG / WebP / 多页 TIFF 补白转 JPEG 逻辑
-def _pil_frame_to_jpeg_bytes(frame) -> io.BytesIO:
+# 透明 PNG / WebP / BMP / 多页 TIFF 补白转 JPEG 逻辑（保留原图 DPI，避免 300-DPI 扫描件被按 96 DPI 放大 3.125 倍）
+def _extract_valid_dpi(info_dict):
+    raw_dpi = (info_dict or {}).get("dpi")
+    if isinstance(raw_dpi, (tuple, list)) and len(raw_dpi) >= 2:
+        try:
+            dx, dy = float(raw_dpi[0]), float(raw_dpi[1])
+            if math.isfinite(dx) and math.isfinite(dy) and 10.0 <= dx <= 2400.0 and 10.0 <= dy <= 2400.0:
+                return (round(dx), round(dy))
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _pil_frame_to_jpeg_bytes(frame, dpi_override=None) -> io.BytesIO:
+    dpi_val = dpi_override or _extract_valid_dpi(getattr(frame, "info", None))
     im = ImageOps.exif_transpose(frame)
+    if dpi_val is None:
+        dpi_val = _extract_valid_dpi(getattr(im, "info", None))
     if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
         rgba = im.convert("RGBA")
         bg = Image.new("RGB", rgba.size, (255, 255, 255))
@@ -44,7 +60,10 @@ def _pil_frame_to_jpeg_bytes(frame) -> io.BytesIO:
     else:
         out = im.convert("RGB")
     buf = io.BytesIO()
-    out.save(buf, format="JPEG", quality=95)
+    save_kw = {"format": "JPEG", "quality": 95}
+    if dpi_val is not None:
+        save_kw["dpi"] = dpi_val
+    out.save(buf, **save_kw)
     buf.seek(0)
     return buf
 
@@ -59,8 +78,10 @@ def _image_to_pdf_inputs(p: Path):
     if ext in (".tif", ".tiff"):
         frames = []
         with Image.open(p) as im:
+            base_dpi = _extract_valid_dpi(getattr(im, "info", None))
             for frame in ImageSequence.Iterator(im):
-                frames.append(_pil_frame_to_jpeg_bytes(frame.copy()))
+                f_dpi = _extract_valid_dpi(getattr(frame, "info", None)) or base_dpi
+                frames.append(_pil_frame_to_jpeg_bytes(frame.copy(), dpi_override=f_dpi))
         return frames
     if ext in _CONVERT_VIA_PIL_EXTS:
         return [_png_to_white_jpeg_bytes(p)]
@@ -68,7 +89,7 @@ def _image_to_pdf_inputs(p: Path):
 
 
 _SUPPORTED_IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff")
-_CONVERT_VIA_PIL_EXTS = (".png", ".webp", ".tif", ".tiff")
+_CONVERT_VIA_PIL_EXTS = (".png", ".webp", ".bmp", ".tif", ".tiff")
 
 
 @bridge.expose
@@ -107,17 +128,53 @@ def run_img2pdf(path, recursive, include_root):
             inputs = []
             try:
                 bridge.update_terminal(f"[*] 正在打包目录: {folder.name}，共 {len(imgs)} 张图片")
-                for idx, img in enumerate(imgs, 1):
-                    if bridge.is_cancelled():
-                        return {
-                            "status": "cancelled",
-                            "msg": f"任务已中止（已生成 {converted_count} 个 PDF）",
-                            "data": {"output_path": str(root_folder)},
-                        }
-                    state.update({"stage": "整理图片", "current": idx, "total": len(imgs)})
-                    if idx % 20 == 0 or idx == len(imgs):
-                        bridge.update_terminal(f"  └─ 已准备图片 {idx}/{len(imgs)}")
-                    inputs.extend(_image_to_pdf_inputs(img))
+                pil_count = sum(1 for im_p in imgs if im_p.suffix.lower() in _CONVERT_VIA_PIL_EXTS)
+                workers = min(4, max(1, os.cpu_count() or 2))
+                if workers > 1 and pil_count >= 4:
+                    # 主线程预初始化 Pillow 插件表，防止多线程 Image.init() 无锁竞态
+                    Image.init()
+                    ex = ThreadPoolExecutor(max_workers=workers)
+                    try:
+                        def _prep_one(im_path: Path):
+                            if bridge.is_cancelled():
+                                return None
+                            return _image_to_pdf_inputs(im_path)
+
+                        futs = [ex.submit(_prep_one, im_p) for im_p in imgs]
+                        for idx, fut in enumerate(futs, 1):
+                            if bridge.is_cancelled():
+                                for f in futs:
+                                    f.cancel()
+                                return {
+                                    "status": "cancelled",
+                                    "msg": f"任务已中止（已生成 {converted_count} 个 PDF）",
+                                    "data": {"output_path": str(root_folder)},
+                                }
+                            part = fut.result()
+                            if part is None:
+                                return {
+                                    "status": "cancelled",
+                                    "msg": f"任务已中止（已生成 {converted_count} 个 PDF）",
+                                    "data": {"output_path": str(root_folder)},
+                                }
+                            inputs.extend(part)
+                            state.update({"stage": "整理图片", "current": idx, "total": len(imgs)})
+                            if idx % 20 == 0 or idx == len(imgs):
+                                bridge.update_terminal(f"  └─ 已准备图片 {idx}/{len(imgs)}")
+                    finally:
+                        ex.shutdown(wait=True, cancel_futures=True)
+                else:
+                    for idx, img in enumerate(imgs, 1):
+                        if bridge.is_cancelled():
+                            return {
+                                "status": "cancelled",
+                                "msg": f"任务已中止（已生成 {converted_count} 个 PDF）",
+                                "data": {"output_path": str(root_folder)},
+                            }
+                        state.update({"stage": "整理图片", "current": idx, "total": len(imgs)})
+                        if idx % 20 == 0 or idx == len(imgs):
+                            bridge.update_terminal(f"  └─ 已准备图片 {idx}/{len(imgs)}")
+                        inputs.extend(_image_to_pdf_inputs(img))
 
                 state.update({"stage": "写入 PDF", "current": None, "total": None})
                 out_file = folder / f"{folder.name}.pdf"
@@ -131,6 +188,7 @@ def run_img2pdf(path, recursive, include_root):
                 bridge.update_terminal(f"  └─ ✅ 已生成: {out_file.name}")
                 converted_count += 1
                 last_output = out_file
+                bridge.update_progress(folder_idx, len(targets), f"已完成目录 {folder_idx}/{len(targets)}")
             except Exception as folder_err:
                 failed_folders.append(f"{folder.name}: {folder_err}")
                 bridge.update_terminal(f"  └─ [x] 打包失败 ({folder.name}): {folder_err}")

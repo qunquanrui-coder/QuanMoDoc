@@ -3,6 +3,7 @@
 import bridge
 import com_office
 from safe_output import new_output_file
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import os
 import shutil
@@ -518,15 +519,23 @@ def run_process_with_heartbeat(cmd, stage_name: str, heartbeat_sec: int = 3, cwd
         try:
             if proc.poll() is None:
                 proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
         except Exception:
             pass
 
 
-def lossless_pdf_optimize(src_pdf: Path, out_pdf: Path) -> tuple[bool, str]:
+def lossless_pdf_optimize(src_pdf: Path, out_pdf: Path, recompress_flate: bool = True) -> tuple[bool, str]:
     """
     使用 pikepdf 做一次快速无损瘦身：
     - 重组对象流
-    - 重压缩流
+    - 重压缩流（大差距有损预压缩时可跳过冗余 Flate 重压提速 20×）
     """
     if pikepdf is None:
         return False, "未安装 pikepdf，跳过无损瘦身"
@@ -537,7 +546,7 @@ def lossless_pdf_optimize(src_pdf: Path, out_pdf: Path) -> tuple[bool, str]:
                 str(out_pdf),
                 object_stream_mode=pikepdf.ObjectStreamMode.generate,
                 compress_streams=True,
-                recompress_flate=True,
+                recompress_flate=bool(recompress_flate),
                 linearize=False,
             )
         return True, "无损瘦身完成"
@@ -660,14 +669,20 @@ def _smart_compress_pdf_pass(
 
     safe_update_terminal("[*] 启动智能清晰度检测（按图分级：高清多压 / 低清保护）...")
 
+    # Pillow 9.5 Image.init() 无内部锁，并发解码前必须在主线程初始化一次
+    Image.init()
+
     image_entries = []
     skipped_count = 0
     tier_counts = {"high": 0, "medium": 0, "low": 0}
+    raw_candidates = []
 
     with fitz.open(str(work_input)) as doc:
         xref_meta: Dict[int, dict] = {}
 
         for page_idx, page in enumerate(doc):
+            if not ui_alive():
+                return []
             try:
                 infos = page.get_image_info(xrefs=True)
             except Exception:
@@ -706,6 +721,8 @@ def _smart_compress_pdf_pass(
                 pass
 
         for xref, meta in xref_meta.items():
+            if not ui_alive():
+                return []
             try:
                 extracted = doc.extract_image(xref)
             except Exception:
@@ -716,13 +733,16 @@ def _smart_compress_pdf_pass(
                 skipped_count += 1
                 continue
 
-            # 跳过带半透明蒙版、显式/色键 /Mask、1-bit 黑白扫描图或 CMYK 四通道图（若 SMask 全不透明则放行参与智能压缩）
+            # 跳过带半透明蒙版、显式/色键 /Mask、反相 /Decode 数组、1-bit 黑白扫描图或 CMYK 四通道图
             smask_xref = extracted.get("smask", 0)
             if smask_xref != 0 and not _is_opaque_smask(doc, smask_xref):
                 skipped_count += 1
                 continue
             try:
                 if doc.xref_get_key(xref, "Mask")[0] != "null":
+                    skipped_count += 1
+                    continue
+                if doc.xref_get_key(xref, "Decode")[0] != "null":
                     skipped_count += 1
                     continue
             except Exception:
@@ -744,205 +764,313 @@ def _smart_compress_pdf_pass(
                 skipped_count += 1
                 continue
 
-            try:
-                with Image.open(io.BytesIO(img_bytes)) as pil_img:
-                    if pil_img.mode in ("CMYK", "RGBA", "LA", "PA"):
-                        skipped_count += 1
-                        continue
-                    w, h = pil_img.size
-                    eff_dpi = None
-                    if meta["max_bw_pt"] > 1.0 and meta["max_bh_pt"] > 1.0:
-                        dpi_x = w / (meta["max_bw_pt"] / 72.0)
-                        dpi_y = h / (meta["max_bh_pt"] / 72.0)
-                        eff_dpi = max(dpi_x, dpi_y)
-                    profile = analyze_image_clarity(pil_img, stream_len, effective_dpi=eff_dpi)
-            except Exception:
-                skipped_count += 1
-                continue
+            raw_candidates.append((xref, meta["page_idx"], stream_len, img_bytes, meta["max_bw_pt"], meta["max_bh_pt"]))
 
-            tier_counts[profile.tier] += 1
-            image_entries.append({
-                "xref": xref,
-                "page_idx": meta["page_idx"],
-                "orig_stream_len": stream_len,
-                "raw_bytes": img_bytes,
-                "profile": profile,
-            })
-
-    if not image_entries:
+    if not raw_candidates:
         safe_update_terminal("[*] 未检测到适合单图重压缩的彩色/灰度位图，将直接启用 Ghostscript")
         return []
 
-    safe_update_terminal(
-        f"[*] PDF 清晰度预检完成：分析 {len(image_entries)} 张位图"
-        f"（高清多压 {tier_counts['high']} 张 / 普通 {tier_counts['medium']} 张 / 低清保护 {tier_counts['low']} 张，"
-        f"跳过透明/黑白/小图 {skipped_count} 张）"
-    )
+    def _analyze_pdf_candidate(cand):
+        if not ui_alive():
+            return None
+        xref, page_idx, stream_len, img_bytes, max_bw_pt, max_bh_pt = cand
+        try:
+            with Image.open(io.BytesIO(img_bytes)) as pil_img:
+                if pil_img.mode in ("CMYK", "RGBA", "LA", "PA"):
+                    return None
+                w, h = pil_img.size
+                eff_dpi = None
+                if max_bw_pt > 1.0 and max_bh_pt > 1.0:
+                    dpi_x = w / (max_bw_pt / 72.0)
+                    dpi_y = h / (max_bh_pt / 72.0)
+                    eff_dpi = max(dpi_x, dpi_y)
+                profile = analyze_image_clarity(pil_img, stream_len, effective_dpi=eff_dpi)
+            return {
+                "xref": xref,
+                "page_idx": page_idx,
+                "orig_stream_len": stream_len,
+                "raw_bytes": img_bytes,
+                "profile": profile,
+            }
+        except Exception:
+            return None
 
-    encode_cache: Dict[Tuple[int, int, int], bytes] = {}
+    workers = min(4, max(1, os.cpu_count() or 2))
+    use_pool = workers > 1 and len(raw_candidates) >= 2
+    executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(max_workers=workers) if use_pool else None
 
-    def eval_pressure(pressure: float) -> Tuple[int, Dict[int, bytes], Dict[str, int]]:
-        saved_bytes = 0
-        replacements: Dict[int, bytes] = {}
-        tier_replaced = {"high": 0, "medium": 0, "low": 0}
+    try:
+        if executor is not None:
+            futs = [executor.submit(_analyze_pdf_candidate, c) for c in raw_candidates]
+            for fut in futs:
+                if not ui_alive():
+                    for f in futs:
+                        f.cancel()
+                    return []
+                entry = fut.result()
+                if entry is None:
+                    skipped_count += 1
+                else:
+                    tier_counts[entry["profile"].tier] += 1
+                    image_entries.append(entry)
+        else:
+            for c in raw_candidates:
+                if not ui_alive():
+                    return []
+                entry = _analyze_pdf_candidate(c)
+                if entry is None:
+                    skipped_count += 1
+                else:
+                    tier_counts[entry["profile"].tier] += 1
+                    image_entries.append(entry)
 
-        for item in image_entries:
-            profile = item["profile"]
-            should_comp, scale, quality, _ = compute_smart_image_plan(profile, pressure)
-            if not should_comp:
-                continue
-
-            scale_key = int(round(scale * 1000))
-            cache_key = (item["xref"], scale_key, quality)
-            new_bytes = encode_cache.get(cache_key)
-            if new_bytes is None:
-                try:
-                    with Image.open(io.BytesIO(item["raw_bytes"])) as pil_img:
-                        new_bytes = _encode_image_bytes(
-                            pil_img,
-                            target_format="JPEG",
-                            scale=scale,
-                            quality=quality,
-                        )
-                except Exception:
-                    continue
-                encode_cache[cache_key] = new_bytes
-
-            if len(new_bytes) < item["orig_stream_len"]:
-                saved_bytes += item["orig_stream_len"] - len(new_bytes)
-                replacements[item["xref"]] = new_bytes
-                tier_replaced[profile.tier] += 1
-
-        est_size = max(1024, work_size - saved_bytes)
-        return est_size, replacements, tier_replaced
-
-    # 内存快速二分搜索压力值，找到最贴近目标体积的参数
-    low_p, high_p = 0.05, 1.0
-    best_plan = None
-
-    for step in range(6):
         if not ui_alive():
             return []
-        mid_p = (low_p + high_p) / 2.0
-        est_size, replacements, tier_replaced = eval_pressure(mid_p)
-        plan = {
-            "pressure": mid_p,
-            "est_size": est_size,
-            "replacements": replacements,
-            "tier_replaced": tier_replaced,
-        }
 
-        if best_plan is None:
-            best_plan = plan
-        else:
-            # 优先落入 [ideal_floor, target_b]，其次 <= target_b 中最大，再次最接近 target_b
-            def plan_rank(pl):
-                sz = pl["est_size"]
-                if ideal_floor <= sz <= target_b:
-                    return (0, abs(sz - target_b))
-                if sz <= target_b:
-                    return (1, target_b - sz)
-                return (2, sz - target_b)
+        if not image_entries:
+            safe_update_terminal("[*] 未检测到适合单图重压缩的彩色/灰度位图，将直接启用 Ghostscript")
+            return []
 
-            if plan_rank(plan) < plan_rank(best_plan):
-                best_plan = plan
+        safe_update_terminal(
+            f"[*] PDF 清晰度预检完成：分析 {len(image_entries)} 张位图"
+            f"（高清多压 {tier_counts['high']} 张 / 普通 {tier_counts['medium']} 张 / 低清保护 {tier_counts['low']} 张，"
+            f"跳过透明/黑白/小图 {skipped_count} 张）"
+        )
 
-        if ideal_floor <= est_size <= target_b:
-            break
-        if est_size > target_b:
-            low_p = mid_p
-        else:
-            high_p = mid_p
+        encode_cache: Dict[Tuple[int, int, int], bytes] = {}
 
-    # 若二分未能压到目标以下，补测一次最大压力 1.0
-    if best_plan is None or best_plan["est_size"] > target_b:
-        est_max, repl_max, tr_max = eval_pressure(1.0)
-        if best_plan is None or est_max < best_plan["est_size"]:
-            best_plan = {
-                "pressure": 1.0,
-                "est_size": est_max,
-                "replacements": repl_max,
-                "tier_replaced": tr_max,
-            }
+        def _encode_pdf_job(job):
+            if not ui_alive():
+                return None
+            cache_key, raw_b, scale, quality = job
+            try:
+                with Image.open(io.BytesIO(raw_b)) as pil_img:
+                    new_b = _encode_image_bytes(
+                        pil_img,
+                        target_format="JPEG",
+                        scale=scale,
+                        quality=quality,
+                    )
+                return cache_key, new_b
+            except Exception:
+                return None
 
-    if not best_plan or not best_plan["replacements"]:
-        safe_update_terminal("[*] 智能单图分析未找到可有效瘦身的位图，将切换至 Ghostscript")
-        return []
+        def eval_pressure(pressure: float) -> Tuple[int, Dict[int, bytes], Dict[str, int]]:
+            saved_bytes = 0
+            replacements: Dict[int, bytes] = {}
+            tier_replaced = {"high": 0, "medium": 0, "low": 0}
+            pending_jobs = []
+            planned = []
 
-    def materialize_pdf(plan_dict, round_tag: str):
-        out_path = tmp_dir / f"smart_pdf_{round_tag}.pdf"
-        xref_to_page = {it["xref"]: it["page_idx"] for it in image_entries}
-        with fitz.open(str(work_input)) as doc:
-            for xref, new_bytes in plan_dict["replacements"].items():
-                page_idx = xref_to_page[xref]
-                try:
-                    doc[page_idx].replace_image(xref, stream=new_bytes)
-                except Exception:
+            for item in image_entries:
+                if not ui_alive():
+                    return work_size, {}, tier_replaced
+                profile = item["profile"]
+                should_comp, scale, quality, _ = compute_smart_image_plan(profile, pressure)
+                if not should_comp:
                     continue
-            doc.save(str(out_path), garbage=4, deflate=True, clean=False)
 
-        if out_path.exists() and os.path.getsize(out_path) > 1024:
-            actual_sz = os.path.getsize(out_path)
-            tr = plan_dict["tier_replaced"]
-            safe_update_terminal(
-                f"[*] PDF 智能分级写回({round_tag}): 压力={int(plan_dict['pressure']*100)}% | "
-                f"实际处理 高清 {tr['high']} / 普通 {tr['medium']} / 低清 {tr['low']} 张 -> {fmt_sz(actual_sz)}"
-            )
-            return {
-                "path": out_path,
-                "size": actual_sz,
-                "param": f"智能分级(压力 {int(plan_dict['pressure']*100)}%)",
-                "pressure": plan_dict["pressure"],
+                scale_key = 1000 if scale >= 0.995 else int(round(scale * 1000))
+                cache_key = (item["xref"], scale_key, quality)
+                planned.append((item, cache_key))
+                if cache_key not in encode_cache:
+                    pending_jobs.append((cache_key, item["raw_bytes"], scale, quality))
+
+            if pending_jobs:
+                if executor is not None and len(pending_jobs) >= 2:
+                    futs = [executor.submit(_encode_pdf_job, j) for j in pending_jobs]
+                    for fut in futs:
+                        if not ui_alive():
+                            for f in futs:
+                                f.cancel()
+                            return work_size, {}, tier_replaced
+                        res_pair = fut.result()
+                        if res_pair is not None:
+                            encode_cache[res_pair[0]] = res_pair[1]
+                else:
+                    for j in pending_jobs:
+                        if not ui_alive():
+                            return work_size, {}, tier_replaced
+                        res_pair = _encode_pdf_job(j)
+                        if res_pair is not None:
+                            encode_cache[res_pair[0]] = res_pair[1]
+
+            for item, cache_key in planned:
+                new_bytes = encode_cache.get(cache_key)
+                if new_bytes is not None and len(new_bytes) < item["orig_stream_len"]:
+                    saved_bytes += item["orig_stream_len"] - len(new_bytes)
+                    replacements[item["xref"]] = new_bytes
+                    tier_replaced[item["profile"].tier] += 1
+
+            est_size = max(1024, work_size - saved_bytes)
+            return est_size, replacements, tier_replaced
+
+        # 内存快速二分搜索压力值，找到最贴近目标体积的参数
+        low_p, high_p = 0.05, 1.0
+        best_plan = None
+
+        for step in range(6):
+            if not ui_alive():
+                return []
+            mid_p = (low_p + high_p) / 2.0
+            est_size, replacements, tier_replaced = eval_pressure(mid_p)
+            if not ui_alive():
+                return []
+            plan = {
+                "pressure": mid_p,
+                "est_size": est_size,
+                "replacements": replacements,
+                "tier_replaced": tier_replaced,
             }
-        return None
 
-    cand1 = materialize_pdf(best_plan, "r1")
-    if cand1:
-        candidates.append(cand1)
+            if best_plan is None:
+                best_plan = plan
+            else:
+                # 优先落入 [ideal_floor, target_b]，其次 <= target_b 中最大，再次最接近 target_b
+                def plan_rank(pl):
+                    sz = pl["est_size"]
+                    if ideal_floor <= sz <= target_b:
+                        return (0, abs(sz - target_b))
+                    if sz <= target_b:
+                        return (1, target_b - sz)
+                    return (2, sz - target_b)
 
-        # 若实际写回大小偏离预估且不在理想区间，按真实偏差做一次校准写回
-        actual_sz = cand1["size"]
-        overhead = actual_sz - best_plan["est_size"]
-        if not (ideal_floor <= actual_sz <= target_b):
-            if actual_sz > target_b and best_plan["pressure"] < 0.98:
-                adjusted_target = max(1024.0, target_b - max(0, overhead))
-                lo, hi = best_plan["pressure"], 1.0
-                refined = None
-                for _ in range(4):
-                    if not ui_alive():
-                        return []
-                    mp = (lo + hi) / 2.0
-                    esz, repl, tr = eval_pressure(mp)
-                    refined = {"pressure": mp, "est_size": esz, "replacements": repl, "tier_replaced": tr}
-                    if esz > adjusted_target:
-                        lo = mp
-                    else:
-                        hi = mp
-                if refined and refined["replacements"]:
-                    cand2 = materialize_pdf(refined, "r2")
-                    if cand2:
-                        candidates.append(cand2)
-            elif actual_sz < ideal_floor and best_plan["pressure"] > 0.08:
-                adjusted_floor = max(1024.0, ideal_floor - overhead)
-                lo, hi = 0.02, best_plan["pressure"]
-                refined = None
-                for _ in range(4):
-                    if not ui_alive():
-                        return []
-                    mp = (lo + hi) / 2.0
-                    esz, repl, tr = eval_pressure(mp)
-                    refined = {"pressure": mp, "est_size": esz, "replacements": repl, "tier_replaced": tr}
-                    if esz < adjusted_floor:
-                        hi = mp
-                    else:
-                        lo = mp
-                if refined and refined["replacements"]:
-                    cand2 = materialize_pdf(refined, "r2")
-                    if cand2:
-                        candidates.append(cand2)
+                if plan_rank(plan) < plan_rank(best_plan):
+                    best_plan = plan
 
-    encode_cache.clear()
-    return candidates
+            if ideal_floor <= est_size <= target_b:
+                break
+            if est_size > target_b:
+                low_p = mid_p
+            else:
+                high_p = mid_p
+
+        # 若二分未能压到目标以下，补测一次最大压力 1.0
+        if not ui_alive():
+            return []
+        if best_plan is None or best_plan["est_size"] > target_b:
+            est_max, repl_max, tr_max = eval_pressure(1.0)
+            if not ui_alive():
+                return []
+            if best_plan is None or est_max < best_plan["est_size"]:
+                best_plan = {
+                    "pressure": 1.0,
+                    "est_size": est_max,
+                    "replacements": repl_max,
+                    "tier_replaced": tr_max,
+                }
+
+        if not ui_alive():
+            return []
+
+        if not best_plan or not best_plan["replacements"]:
+            safe_update_terminal("[*] 智能单图分析未找到可有效瘦身的位图，将切换至 Ghostscript")
+            return []
+
+        def materialize_pdf(plan_dict, round_tag: str):
+            if not ui_alive():
+                return None
+            out_path = tmp_dir / f"smart_pdf_{round_tag}.pdf"
+            xref_to_page = {it["xref"]: it["page_idx"] for it in image_entries}
+            with fitz.open(str(work_input)) as doc:
+                for xref, new_bytes in plan_dict["replacements"].items():
+                    page_idx = xref_to_page[xref]
+                    try:
+                        doc[page_idx].replace_image(xref, stream=new_bytes)
+                    except Exception:
+                        continue
+                doc.save(str(out_path), garbage=4, deflate=True, clean=False)
+
+            if out_path.exists() and os.path.getsize(out_path) > 1024:
+                actual_sz = os.path.getsize(out_path)
+                tr = plan_dict["tier_replaced"]
+                safe_update_terminal(
+                    f"[*] PDF 智能分级写回({round_tag}): 压力={int(plan_dict['pressure']*100)}% | "
+                    f"实际处理 高清 {tr['high']} / 普通 {tr['medium']} / 低清 {tr['low']} 张 -> {fmt_sz(actual_sz)}"
+                )
+                return {
+                    "path": out_path,
+                    "size": actual_sz,
+                    "param": f"智能分级(压力 {int(plan_dict['pressure']*100)}%)",
+                    "pressure": plan_dict["pressure"],
+                }
+            return None
+
+        cand1 = materialize_pdf(best_plan, "r1")
+        if cand1:
+            candidates.append(cand1)
+
+            # 若实际写回大小偏离预估且不在理想区间，按真实偏差做一次校准写回（保留最优候选而非末轮覆盖）
+            actual_sz = cand1["size"]
+            overhead = actual_sz - best_plan["est_size"]
+            if not (ideal_floor <= actual_sz <= target_b):
+                if actual_sz > target_b and best_plan["pressure"] < 0.98:
+                    adjusted_target = max(1024.0, target_b - max(0, overhead))
+                    lo, hi = best_plan["pressure"], 1.0
+                    best_refined = None
+                    for _ in range(4):
+                        if not ui_alive():
+                            return []
+                        mp = (lo + hi) / 2.0
+                        esz, repl, tr = eval_pressure(mp)
+                        if not ui_alive():
+                            return []
+                        cur_ref = {"pressure": mp, "est_size": esz, "replacements": repl, "tier_replaced": tr}
+                        if best_refined is None:
+                            best_refined = cur_ref
+                        else:
+                            def _ref_rank(pl):
+                                s = pl["est_size"]
+                                return (0, abs(s - adjusted_target)) if s <= adjusted_target else (1, s - adjusted_target)
+                            if _ref_rank(cur_ref) < _ref_rank(best_refined):
+                                best_refined = cur_ref
+                        if esz > adjusted_target:
+                            lo = mp
+                        else:
+                            hi = mp
+                    if best_refined and best_refined["replacements"]:
+                        cand2 = materialize_pdf(best_refined, "r2")
+                        if cand2:
+                            candidates.append(cand2)
+                elif actual_sz < ideal_floor and best_plan["pressure"] > 0.08:
+                    adjusted_floor = max(1024.0, ideal_floor - overhead)
+                    adjusted_ceil = max(adjusted_floor, target_b - overhead)
+                    lo, hi = 0.02, best_plan["pressure"]
+                    best_refined = None
+                    for _ in range(4):
+                        if not ui_alive():
+                            return []
+                        mp = (lo + hi) / 2.0
+                        esz, repl, tr = eval_pressure(mp)
+                        if not ui_alive():
+                            return []
+                        cur_ref = {"pressure": mp, "est_size": esz, "replacements": repl, "tier_replaced": tr}
+                        if best_refined is None:
+                            best_refined = cur_ref
+                        else:
+                            def _ref_rank2(pl):
+                                s = pl["est_size"]
+                                if adjusted_floor <= s <= adjusted_ceil:
+                                    return (0, abs(s - adjusted_ceil))
+                                if s <= adjusted_ceil:
+                                    return (1, adjusted_ceil - s)
+                                return (2, s - adjusted_ceil)
+                            if _ref_rank2(cur_ref) < _ref_rank2(best_refined):
+                                best_refined = cur_ref
+                        if esz < adjusted_floor:
+                            hi = mp
+                        else:
+                            lo = mp
+                    if best_refined and best_refined["replacements"]:
+                        cand2 = materialize_pdf(best_refined, "r2")
+                        if cand2:
+                            candidates.append(cand2)
+
+        encode_cache.clear()
+        return candidates
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
 
 
 def _smart_compress_docx(
@@ -951,20 +1079,31 @@ def _smart_compress_docx(
     target_b: float,
     tmp_dir: Path,
     fmt_sz,
+    from_legacy_doc: bool = False,
 ):
     """Word (.docx) 智能清晰度分级压缩引擎。"""
     try:
-        from PIL import Image
+        from PIL import Image, ImageOps
     except ImportError:
         return {
             "status": "error",
             "msg": "缺少图片处理库，请先在终端执行: pip install Pillow",
         }
 
+    Image.init()
+
     original_size = os.path.getsize(in_p)
     safe_update_terminal(f"[*] 原始文件大小: {fmt_sz(original_size)} | 目标大小: {fmt_sz(target_b)}")
 
     if original_size <= target_b:
+        if from_legacy_doc:
+            final = original_input.parent / f"{original_input.stem}_compressed.docx"
+            final = _copy_to_unique_output(in_p, final)
+            return {
+                "status": "success",
+                "msg": f"压缩完成：{final.name}（格式升级后已低于目标体积）",
+                "data": {"output_path": str(final)},
+            }
         return {"status": "success", "msg": "原文件已不大于目标大小，无需压缩。"}
 
     with zipfile.ZipFile(in_p, "r") as zin:
@@ -973,179 +1112,263 @@ def _smart_compress_docx(
 
     display_inches = _extract_docx_image_display_inches(item_data)
 
+    media_candidates = [
+        item.filename for item in item_list
+        if item.filename.startswith("word/media/") and item.filename.lower().endswith((".png", ".jpg", ".jpeg"))
+    ]
+
+    def _analyze_docx_media(fname: str):
+        if not ui_alive():
+            return None
+        raw = item_data[fname]
+        try:
+            with Image.open(io.BytesIO(raw)) as raw_img:
+                img = ImageOps.exif_transpose(raw_img)
+                w, h = img.size
+                eff_dpi = None
+                disp = display_inches.get(fname)
+                if disp and disp[0] > 0.05 and disp[1] > 0.05:
+                    eff_dpi = max(w / disp[0], h / disp[1])
+                profile = analyze_image_clarity(img, len(raw), effective_dpi=eff_dpi)
+                return fname, profile
+        except Exception:
+            return None
+
     media_profiles: Dict[str, ImageClarityProfile] = {}
     tier_counts = {"high": 0, "medium": 0, "low": 0}
-
-    for item in item_list:
-        fname = item.filename
-        if fname.startswith("word/media/") and fname.lower().endswith((".png", ".jpg", ".jpeg")):
-            raw = item_data[fname]
-            try:
-                with Image.open(io.BytesIO(raw)) as img:
-                    w, h = img.size
-                    eff_dpi = None
-                    disp = display_inches.get(fname)
-                    if disp and disp[0] > 0.05 and disp[1] > 0.05:
-                        eff_dpi = max(w / disp[0], h / disp[1])
-                    profile = analyze_image_clarity(img, len(raw), effective_dpi=eff_dpi)
-                    media_profiles[fname] = profile
-                    tier_counts[profile.tier] += 1
-            except Exception:
-                continue
-
-    if not media_profiles:
-        safe_update_terminal("[*] 文档中未检测到可压缩图片，尝试无损重打包...")
-        out_t = tmp_dir / "repacked.docx"
-        with zipfile.ZipFile(out_t, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
-            for item in item_list:
-                _write_docx_zip_entry(zout, item, item_data[item.filename], compresslevel=9)
-        final = original_input.parent / f"{original_input.stem}_compressed.docx"
-        final = _copy_to_unique_output(out_t, final)
-        return {"status": "success", "msg": f"压缩完成：{final.name}", "data": {"output_path": str(final)}}
-
-    safe_update_terminal(
-        f"[*] Word 清晰度预检完成：共 {len(media_profiles)} 张图片"
-        f"（高清多压 {tier_counts['high']} 张 / 普通 {tier_counts['medium']} 张 / 低清保护 {tier_counts['low']} 张）"
+    workers = min(4, max(1, os.cpu_count() or 2))
+    executor: Optional[ThreadPoolExecutor] = (
+        ThreadPoolExecutor(max_workers=workers) if (workers > 1 and len(media_candidates) >= 2) else None
     )
 
-    ideal_floor = target_b * WORD_FLOOR_RATIO
-    low_p, high_p = 0.05, 1.0
-    candidates = []
-    encode_cache: Dict[Tuple[str, int, int, bool], bytes] = {}
-    max_iters = 6
+    try:
+        if executor is not None:
+            futs = [executor.submit(_analyze_docx_media, fn) for fn in media_candidates]
+            for fut in futs:
+                if not ui_alive():
+                    for f in futs:
+                        f.cancel()
+                    return {"status": "cancelled", "msg": "任务已由用户中止。"}
+                res_pair = fut.result()
+                if res_pair is not None:
+                    media_profiles[res_pair[0]] = res_pair[1]
+                    tier_counts[res_pair[1].tier] += 1
+        else:
+            for fn in media_candidates:
+                if not ui_alive():
+                    return {"status": "cancelled", "msg": "任务已由用户中止。"}
+                res_pair = _analyze_docx_media(fn)
+                if res_pair is not None:
+                    media_profiles[res_pair[0]] = res_pair[1]
+                    tier_counts[res_pair[1].tier] += 1
 
-    # 预计算非媒体条目的 ZIP 压缩开销（仅测一次），二分阶段纯内存估算大小，收敛后再写盘提速 3x~5x
-    non_media_buf = io.BytesIO()
-    with zipfile.ZipFile(non_media_buf, "w", compression=zipfile.ZIP_DEFLATED) as zbase:
-        for item in item_list:
-            if item.filename not in media_profiles:
-                _write_docx_zip_entry(zbase, item, item_data[item.filename])
-    base_non_media_bytes = non_media_buf.tell()
+        if not media_profiles:
+            safe_update_terminal("[*] 文档中未检测到可压缩图片，尝试无损重打包...")
+            out_t = tmp_dir / "repacked.docx"
+            with zipfile.ZipFile(out_t, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
+                for item in item_list:
+                    _write_docx_zip_entry(zout, item, item_data[item.filename], compresslevel=9)
+            final = original_input.parent / f"{original_input.stem}_compressed.docx"
+            final = _copy_to_unique_output(out_t, final)
+            return {"status": "success", "msg": f"压缩完成：{final.name}", "data": {"output_path": str(final)}}
 
-    def _eval_docx_pressure(pressure: float):
-        est_media_bytes = 0
-        chosen_map: Dict[str, bytes] = {}
-        tier_replaced = {"high": 0, "medium": 0, "low": 0}
-        for fname, profile in media_profiles.items():
-            data = item_data[fname]
-            should_comp, scale, quality, quantize_png = compute_smart_image_plan(profile, pressure)
-            if not should_comp:
-                chosen_map[fname] = data
-                est_media_bytes += len(data) + 96
-                continue
-            fmt = "JPEG" if fname.lower().endswith((".jpg", ".jpeg")) else "PNG"
-            cache_key = (fname, int(round(scale * 1000)), quality, quantize_png if fmt == "PNG" else False)
-            encoded = encode_cache.get(cache_key)
-            if encoded is None:
-                try:
-                    with Image.open(io.BytesIO(data)) as img:
-                        encoded = _encode_image_bytes(
-                            img,
-                            target_format=fmt,
-                            scale=scale,
-                            quality=quality,
-                            quantize_png=(quantize_png if fmt == "PNG" else False),
-                        )
-                except Exception:
-                    encoded = data
-                encode_cache[cache_key] = encoded
-            if len(encoded) < len(data):
-                chosen_map[fname] = encoded
-                est_media_bytes += len(encoded) + 96
-                tier_replaced[profile.tier] += 1
-            else:
-                chosen_map[fname] = data
-                est_media_bytes += len(data) + 96
-        return base_non_media_bytes + est_media_bytes, chosen_map, tier_replaced
-
-    def _materialize_docx(out_path: Path, chosen_map: Dict[str, bytes], pressure: float, tier_replaced: Dict[str, int], label_prefix: str):
-        with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-            for item in item_list:
-                fname = item.filename
-                _write_docx_zip_entry(zout, item, chosen_map.get(fname, item_data[fname]))
-        actual_sz = os.path.getsize(out_path)
         safe_update_terminal(
-            f"[*] {label_prefix}: 压力={int(pressure*100)}% | "
-            f"实际压缩 高清 {tier_replaced['high']} / 普通 {tier_replaced['medium']} / 低清 {tier_replaced['low']} 张 -> {fmt_sz(actual_sz)}"
+            f"[*] Word 清晰度预检完成：共 {len(media_profiles)} 张图片"
+            f"（高清多压 {tier_counts['high']} 张 / 普通 {tier_counts['medium']} 张 / 低清保护 {tier_counts['low']} 张）"
         )
-        candidates.append({
-            "path": out_path,
-            "size": actual_sz,
-            "param": f"智能分级(压力 {int(pressure*100)}%)",
-        })
-        return actual_sz
 
-    best_est_tuple = None
-    best_under_tuple = None
+        ideal_floor = target_b * WORD_FLOOR_RATIO
+        low_p, high_p = 0.05, 1.0
+        candidates = []
+        encode_cache: Dict[Tuple[str, int, int, bool], bytes] = {}
+        max_iters = 6
 
-    for i in range(max_iters):
+        # 预计算非媒体条目的 ZIP 压缩开销（仅测一次），二分阶段纯内存估算大小，收敛后再写盘提速 3x~5x
+        non_media_buf = io.BytesIO()
+        with zipfile.ZipFile(non_media_buf, "w", compression=zipfile.ZIP_DEFLATED) as zbase:
+            for item in item_list:
+                if item.filename not in media_profiles:
+                    _write_docx_zip_entry(zbase, item, item_data[item.filename])
+        base_non_media_bytes = non_media_buf.tell()
+
+        def _encode_docx_job(job):
+            if not ui_alive():
+                return None
+            cache_key, data_b, fmt, scale, quality, q_png = job
+            try:
+                with Image.open(io.BytesIO(data_b)) as raw_img:
+                    img = ImageOps.exif_transpose(raw_img)
+                    encoded = _encode_image_bytes(
+                        img,
+                        target_format=fmt,
+                        scale=scale,
+                        quality=quality,
+                        quantize_png=q_png,
+                    )
+                return cache_key, encoded
+            except Exception:
+                return cache_key, data_b
+
+        def _eval_docx_pressure(pressure: float):
+            est_media_bytes = 0
+            chosen_map: Dict[str, bytes] = {}
+            tier_replaced = {"high": 0, "medium": 0, "low": 0}
+            pending_jobs = []
+            planned = []
+
+            for fname, profile in media_profiles.items():
+                if not ui_alive():
+                    return base_non_media_bytes, chosen_map, tier_replaced
+                data = item_data[fname]
+                should_comp, scale, quality, quantize_png = compute_smart_image_plan(profile, pressure)
+                if not should_comp:
+                    chosen_map[fname] = data
+                    est_media_bytes += len(data) + 96
+                    continue
+                fmt = "JPEG" if fname.lower().endswith((".jpg", ".jpeg")) else "PNG"
+                # PNG 编码不依赖 quality，且 scale >= 0.995 不触发缩放，归一化缓存键消除冗余重复编码
+                scale_key = 1000 if scale >= 0.995 else int(round(scale * 1000))
+                quality_key = 0 if fmt == "PNG" else quality
+                q_png = quantize_png if fmt == "PNG" else False
+                cache_key = (fname, scale_key, quality_key, q_png)
+                planned.append((fname, profile, data, cache_key))
+                if cache_key not in encode_cache:
+                    pending_jobs.append((cache_key, data, fmt, scale, quality, q_png))
+
+            if pending_jobs:
+                if executor is not None and len(pending_jobs) >= 2:
+                    futs = [executor.submit(_encode_docx_job, j) for j in pending_jobs]
+                    for fut in futs:
+                        if not ui_alive():
+                            for f in futs:
+                                f.cancel()
+                            return base_non_media_bytes, chosen_map, tier_replaced
+                        res_pair = fut.result()
+                        if res_pair is not None:
+                            encode_cache[res_pair[0]] = res_pair[1]
+                else:
+                    for j in pending_jobs:
+                        if not ui_alive():
+                            return base_non_media_bytes, chosen_map, tier_replaced
+                        res_pair = _encode_docx_job(j)
+                        if res_pair is not None:
+                            encode_cache[res_pair[0]] = res_pair[1]
+
+            for fname, profile, data, cache_key in planned:
+                encoded = encode_cache.get(cache_key, data)
+                if len(encoded) < len(data):
+                    chosen_map[fname] = encoded
+                    est_media_bytes += len(encoded) + 96
+                    tier_replaced[profile.tier] += 1
+                else:
+                    chosen_map[fname] = data
+                    est_media_bytes += len(data) + 96
+            return base_non_media_bytes + est_media_bytes, chosen_map, tier_replaced
+
+        def _materialize_docx(out_path: Path, chosen_map: Dict[str, bytes], pressure: float, tier_replaced: Dict[str, int], label_prefix: str):
+            with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                for item in item_list:
+                    fname = item.filename
+                    _write_docx_zip_entry(zout, item, chosen_map.get(fname, item_data[fname]))
+            actual_sz = os.path.getsize(out_path)
+            safe_update_terminal(
+                f"[*] {label_prefix}: 压力={int(pressure*100)}% | "
+                f"实际压缩 高清 {tier_replaced['high']} / 普通 {tier_replaced['medium']} / 低清 {tier_replaced['low']} 张 -> {fmt_sz(actual_sz)}"
+            )
+            candidates.append({
+                "path": out_path,
+                "size": actual_sz,
+                "param": f"智能分级(压力 {int(pressure*100)}%)",
+            })
+            return actual_sz
+
+        best_est_tuple = None
+        best_under_tuple = None
+
+        for i in range(max_iters):
+            if not ui_alive():
+                return {"status": "cancelled", "msg": "任务已由用户中止。"}
+
+            mid_p = (low_p + high_p) / 2.0
+            bridge.update_progress(20 + int((i + 1) * 60 / max_iters), 100, f"Word 智能估算迭代 {i+1}/{max_iters} (压力 {int(mid_p*100)}%)")
+            est_sz, chosen_map, tier_replaced = _eval_docx_pressure(mid_p)
+            if not ui_alive():
+                return {"status": "cancelled", "msg": "任务已由用户中止。"}
+            if best_est_tuple is None or abs(est_sz - target_b) < abs(best_est_tuple[0] - target_b):
+                best_est_tuple = (est_sz, mid_p, chosen_map, tier_replaced)
+            if est_sz <= target_b:
+                if best_under_tuple is None or est_sz > best_under_tuple[0]:
+                    best_under_tuple = (est_sz, mid_p, chosen_map, tier_replaced)
+
+            if ideal_floor <= est_sz <= target_b:
+                safe_update_terminal(f"[*] Word 内存估算命中理想区间（压力 {int(mid_p*100)}%，预计 {fmt_sz(est_sz)}）")
+                break
+            if est_sz > target_b:
+                low_p = mid_p
+            else:
+                high_p = mid_p
+
         if not ui_alive():
             return {"status": "cancelled", "msg": "任务已由用户中止。"}
 
-        mid_p = (low_p + high_p) / 2.0
-        bridge.update_progress(20 + int((i + 1) * 60 / max_iters), 100, f"Word 智能估算迭代 {i+1}/{max_iters} (压力 {int(mid_p*100)}%)")
-        est_sz, chosen_map, tier_replaced = _eval_docx_pressure(mid_p)
-        if best_est_tuple is None or abs(est_sz - target_b) < abs(best_est_tuple[0] - target_b):
-            best_est_tuple = (est_sz, mid_p, chosen_map, tier_replaced)
-        if est_sz <= target_b:
-            if best_under_tuple is None or est_sz > best_under_tuple[0]:
-                best_under_tuple = (est_sz, mid_p, chosen_map, tier_replaced)
-
-        if ideal_floor <= est_sz <= target_b:
-            safe_update_terminal(f"[*] Word 内存估算命中理想区间（压力 {int(mid_p*100)}%，预计 {fmt_sz(est_sz)}）")
-            break
-        if est_sz > target_b:
-            low_p = mid_p
-        else:
-            high_p = mid_p
-
-    pick = best_under_tuple or best_est_tuple
-    tested_max = False
-    if pick is not None:
-        _, pick_p, pick_map, pick_tiers = pick
-        bridge.update_progress(86, 100, "正在打包 Word 压缩成品...")
-        actual_sz = _materialize_docx(tmp_dir / f"smart_w_{int(pick_p*100)}.docx", pick_map, pick_p, pick_tiers, "Word 智能收敛落盘")
-        if pick_p >= 0.999:
-            tested_max = True
-        if actual_sz > target_b and pick_p < 0.99:
-            adj_p = min(1.0, pick_p + max(0.12, (actual_sz - target_b) / max(actual_sz, 1.0)))
-            _, adj_map, adj_tiers = _eval_docx_pressure(adj_p)
-            _materialize_docx(tmp_dir / f"smart_w_adj_{int(adj_p*100)}.docx", adj_map, adj_p, adj_tiers, "Word 智能微调落盘")
-            if adj_p >= 0.999:
+        pick = best_under_tuple or best_est_tuple
+        tested_max = False
+        if pick is not None:
+            _, pick_p, pick_map, pick_tiers = pick
+            bridge.update_progress(86, 100, "正在打包 Word 压缩成品...")
+            actual_sz = _materialize_docx(tmp_dir / f"smart_w_{int(pick_p*100)}.docx", pick_map, pick_p, pick_tiers, "Word 智能收敛落盘")
+            if pick_p >= 0.999:
                 tested_max = True
+            if actual_sz > target_b and pick_p < 0.99:
+                if not ui_alive():
+                    return {"status": "cancelled", "msg": "任务已由用户中止。"}
+                adj_p = min(1.0, pick_p + max(0.12, (actual_sz - target_b) / max(actual_sz, 1.0)))
+                _, adj_map, adj_tiers = _eval_docx_pressure(adj_p)
+                if not ui_alive():
+                    return {"status": "cancelled", "msg": "任务已由用户中止。"}
+                _materialize_docx(tmp_dir / f"smart_w_adj_{int(adj_p*100)}.docx", adj_map, adj_p, adj_tiers, "Word 智能微调落盘")
+                if adj_p >= 0.999:
+                    tested_max = True
 
-    # 若仍全部高于目标大小且尚未测满压力，补测一次满压力 1.0
-    if not tested_max and candidates and all(c["size"] > target_b for c in candidates):
-        _, max_map, max_tiers = _eval_docx_pressure(1.0)
-        _materialize_docx(tmp_dir / "smart_w_max.docx", max_map, 1.0, max_tiers, "Word 智能满压力兜底")
+        # 若仍全部高于目标大小且尚未测满压力，补测一次满压力 1.0
+        if not tested_max and candidates and all(c["size"] > target_b for c in candidates):
+            if not ui_alive():
+                return {"status": "cancelled", "msg": "任务已由用户中止。"}
+            _, max_map, max_tiers = _eval_docx_pressure(1.0)
+            if not ui_alive():
+                return {"status": "cancelled", "msg": "任务已由用户中止。"}
+            _materialize_docx(tmp_dir / "smart_w_max.docx", max_map, 1.0, max_tiers, "Word 智能满压力兜底")
 
-    encode_cache.clear()
-    best, choose_msg = choose_best_candidate(
-        candidates=candidates,
-        target_b=int(target_b),
-        floor_ratio=WORD_FLOOR_RATIO,
-    )
-
-    final = original_input.parent / f"{original_input.stem}_compressed.docx"
-
-    if best and best["path"].exists():
-        final = _copy_to_unique_output(best["path"], final)
-
-        safe_update_terminal(f"[*] {choose_msg}")
-        safe_update_terminal(
-            f"[*] 最终选中结果: {fmt_sz(best['size'])} | 策略={best['param']}"
+        encode_cache.clear()
+        best, choose_msg = choose_best_candidate(
+            candidates=candidates,
+            target_b=int(target_b),
+            floor_ratio=WORD_FLOOR_RATIO,
         )
 
-        if best["size"] > target_b:
-            return {
-                "status": "success",
-                "msg": f"压缩完成：{final.name}（未低于目标，但已是最接近结果）",
-                "data": {"output_path": str(final)},
-            }
+        final = original_input.parent / f"{original_input.stem}_compressed.docx"
 
-        return {"status": "success", "msg": f"压缩完成：{final.name}", "data": {"output_path": str(final)}}
+        if best and best["path"].exists():
+            final = _copy_to_unique_output(best["path"], final)
 
-    return {"status": "error", "msg": "Word 压缩失败。"}
+            safe_update_terminal(f"[*] {choose_msg}")
+            safe_update_terminal(
+                f"[*] 最终选中结果: {fmt_sz(best['size'])} | 策略={best['param']}"
+            )
+
+            if best["size"] > target_b:
+                return {
+                    "status": "success",
+                    "msg": f"压缩完成：{final.name}（未低于目标，但已是最接近结果）",
+                    "data": {"output_path": str(final)},
+                }
+
+            return {"status": "success", "msg": f"压缩完成：{final.name}", "data": {"output_path": str(final)}}
+
+        return {"status": "error", "msg": "Word 压缩失败。"}
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
 
 
 @bridge.expose
@@ -1199,9 +1422,11 @@ def run_compress(path_str, target_size, unit, smart_mode=True):
                         "msg": f"任务已中止（已完成 {succeeded}/{len(targets)} 个）",
                         "data": {"output_path": str(original_input)},
                     }
-                bridge.update_progress(idx - 1, len(targets), f"瘦身 {item.name} ({idx}/{len(targets)})")
                 safe_update_terminal(f"[*] ({idx}/{len(targets)}) 处理: {item.name}")
-                res = _compress_single_file(item, target_val, unit_norm, bool(smart_mode))
+                with bridge.progress_scope((idx - 1) / len(targets), idx / len(targets), f"瘦身 {item.name} ({idx}/{len(targets)})"):
+                    bridge.update_progress(0, 1, f"瘦身 {item.name} ({idx}/{len(targets)})")
+                    res = _compress_single_file(item, target_val, unit_norm, bool(smart_mode))
+                    bridge.update_progress(1, 1, f"已完成 {idx}/{len(targets)}")
                 if res.get("status") == "success":
                     succeeded += 1
                 elif res.get("status") == "cancelled":
@@ -1212,7 +1437,6 @@ def run_compress(path_str, target_size, unit, smart_mode=True):
                     }
                 else:
                     failed.append(f"{item.name}: {res.get('msg', '未知错误')}")
-                bridge.update_progress(idx, len(targets), f"已完成 {idx}/{len(targets)}")
 
             if succeeded == 0:
                 return {"status": "error", "msg": f"全部文件压缩失败：{failed[0] if failed else '未知错误'}"}
@@ -1308,6 +1532,8 @@ def _pymupdf_deep_compress_pdf_pass(
                 try:
                     if doc.xref_get_key(xref, "Mask")[0] != "null":
                         continue
+                    if doc.xref_get_key(xref, "Decode")[0] != "null":
+                        continue
                 except Exception:
                     pass
                 img_bytes = extracted["image"]
@@ -1396,11 +1622,17 @@ def _compress_single_file(original_input: Path, target_val: float, unit: str, us
         ext = in_p.suffix.lower()
         fmt_sz = fmt_size_factory(unit)
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(prefix=".comp_", ignore_cleanup_errors=True) as tmp:
             tmp_dir = Path(tmp)
+            from_legacy_doc = False
 
             # ================== 格式预处理：旧版 .doc 自动升级 ==================
             if ext == ".doc":
+                orig_doc_size = os.path.getsize(in_p)
+                if orig_doc_size <= target_b:
+                    safe_update_terminal(f"[*] 原始文件大小: {fmt_sz(orig_doc_size)} | 目标大小: {fmt_sz(target_b)}")
+                    return {"status": "success", "msg": "原文件已不大于目标大小，无需压缩。"}
+
                 safe_update_terminal("[*] 检测到旧版 .doc，正在后台自动升级为 .docx...")
 
                 import pythoncom
@@ -1410,25 +1642,21 @@ def _compress_single_file(original_input: Path, target_val: float, unit: str, us
                 doc = None
                 pythoncom.CoInitialize()
                 try:
-                    word, _ = com_office.dispatch_word_app(win32com.client.DispatchEx)
+                    word, prog_id = com_office.dispatch_word_app(win32com.client.DispatchEx)
                     try:
                         word.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
                     except Exception:
                         pass
                     word.Visible = False
                     word.DisplayAlerts = 0
-                    doc = word.Documents.Open(
-                        str(in_p),
-                        ConfirmConversions=False,
-                        ReadOnly=True,
-                        PasswordDocument="",
-                    )
+                    doc = com_office.open_word_document(word, str(in_p), read_only=True, prog_id=prog_id)
                     temp_docx = tmp_dir / f"{original_input.stem}_temp.docx"
                     doc.SaveAs(str(temp_docx), FileFormat=16)
                     doc.Close(0)
                     doc = None
                     in_p = temp_docx
                     ext = ".docx"
+                    from_legacy_doc = True
                     safe_update_terminal("[*] 格式升级完毕，准备进入 Word 压缩引擎...")
                 finally:
                     if doc is not None:
@@ -1462,10 +1690,11 @@ def _compress_single_file(original_input: Path, target_val: float, unit: str, us
                 if original_size <= target_b:
                     return {"status": "success", "msg": "原文件已不大于目标大小，无需压缩。"}
 
-                # 第一步：无损瘦身
+                # 第一步：无损瘦身（差距过大且启用智能压缩时跳过冗余 Flate 重压提速 ~20x）
                 bridge.update_progress(15, 100, f"无损结构优化: {original_input.name}")
                 lossless_pdf = tmp_dir / "lossless_optimized.pdf"
-                ok, info = lossless_pdf_optimize(in_p, lossless_pdf)
+                do_recompress_flate = not (use_smart and original_size > target_b * 1.5)
+                ok, info = lossless_pdf_optimize(in_p, lossless_pdf, recompress_flate=do_recompress_flate)
                 safe_update_terminal(f"[*] {info}")
 
                 work_input = in_p
@@ -1664,12 +1893,13 @@ def _compress_single_file(original_input: Path, target_val: float, unit: str, us
                         target_b=target_b,
                         tmp_dir=tmp_dir,
                         fmt_sz=fmt_sz,
+                        from_legacy_doc=from_legacy_doc,
                     )
 
                 safe_update_terminal("[*] 智能路由：启动 Word 传统压缩引擎 (Pillow)")
 
                 try:
-                    from PIL import Image
+                    from PIL import Image, ImageOps
                 except ImportError:
                     return {
                         "status": "error",
@@ -1680,6 +1910,14 @@ def _compress_single_file(original_input: Path, target_val: float, unit: str, us
                 safe_update_terminal(f"[*] 原始文件大小: {fmt_sz(original_size)} | 目标大小: {fmt_sz(target_b)}")
 
                 if original_size <= target_b:
+                    if from_legacy_doc:
+                        final = original_input.parent / f"{original_input.stem}_compressed.docx"
+                        final = _copy_to_unique_output(in_p, final)
+                        return {
+                            "status": "success",
+                            "msg": f"压缩完成：{final.name}（格式升级后已低于目标体积）",
+                            "data": {"output_path": str(final)},
+                        }
                     return {"status": "success", "msg": "原文件已不大于目标大小，无需压缩。"}
 
                 low_q, high_q = 10, 95
@@ -1718,7 +1956,8 @@ def _compress_single_file(original_input: Path, target_val: float, unit: str, us
                                 (".png", ".jpg", ".jpeg")
                             ):
                                 try:
-                                    with Image.open(io.BytesIO(data)) as img:
+                                    with Image.open(io.BytesIO(data)) as raw_img:
+                                        img = ImageOps.exif_transpose(raw_img)
                                         img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
                                         img_byte_arr = io.BytesIO()
 

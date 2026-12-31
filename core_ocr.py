@@ -12,7 +12,8 @@ import threading
 import time
 import uuid
 import warnings
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, as_completed, wait as futures_wait
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -224,10 +225,30 @@ if TESSDATA_DIR.exists() and TESSDATA_DIR.is_dir():
 else:
     os.environ.pop("TESSDATA_PREFIX", None)
 
-try:
-    import ocrmypdf
-except Exception:
-    ocrmypdf = None
+# 按需延迟导入 ocrmypdf，避免 RapidOCR 多进程子工作进程每次 spawn 浪费 ~0.5s 与额外内存
+_OCRMYPDF_UNLOADED = object()
+_ocrmypdf_cache: Any = _OCRMYPDF_UNLOADED
+
+
+def _get_ocrmypdf():
+    global _ocrmypdf_cache
+    if "ocrmypdf" in globals():
+        return globals()["ocrmypdf"]
+    if _ocrmypdf_cache is _OCRMYPDF_UNLOADED:
+        try:
+            import ocrmypdf as _mod
+            _ocrmypdf_cache = _mod
+        except Exception:
+            _ocrmypdf_cache = None
+        globals()["ocrmypdf"] = _ocrmypdf_cache
+    return _ocrmypdf_cache
+
+
+def __getattr__(name: str):
+    if name == "ocrmypdf":
+        return _get_ocrmypdf()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 logging.getLogger("ocrmypdf").setLevel(logging.ERROR)
 warnings.filterwarnings("ignore", module=r"^(ocrmypdf|pdfminer|PIL)")
@@ -809,6 +830,80 @@ def _compute_ocr_workers(pages_count: int) -> int:
     return min(max_workers, max(1, pages_count))
 
 
+class _SharedOcrPool:
+    """
+    面向单次 run_ocr 批处理的懒加载共享进程池：
+    - 仅在遇到首个满足多进程条件的 PDF 时启动，全单页/已跳过文档零冷启动开销；
+    - 全批复用同一组子进程与 ONNX 模型，避免每份 PDF 重复 spawn + 重载模型；
+    - 兼容 Python 3.10（不使用 Python 3.11+ 的 max_tasks_per_child）；
+    - 在 run_ocr 的 finally 中强制 wait=True 彻底退出，杜绝 Windows 文件锁与常驻内存残留。
+    """
+
+    def __init__(self, detect_inverted: bool) -> None:
+        self.detect_inverted = bool(detect_inverted)
+        self.executor: Optional[ProcessPoolExecutor] = None
+        self.workers: int = 0
+        self.broken: bool = False
+        self._registered: bool = False
+
+    def kill_procs(self) -> None:
+        ex = self.executor
+        if ex is None:
+            return
+        procs = list((getattr(ex, "_processes", None) or {}).values())
+        for p in procs:
+            try:
+                if p.is_alive():
+                    p.terminate()
+            except Exception:
+                pass
+        for p in procs:
+            try:
+                p.join(timeout=0.5)
+            except Exception:
+                pass
+
+    def ensure_started(self, pages_hint: int) -> Optional[ProcessPoolExecutor]:
+        if self.broken:
+            return None
+        if self.executor is not None:
+            return self.executor
+        workers = _compute_ocr_workers(max(pages_hint, 4))
+        if workers <= 1:
+            return None
+        cpu_cnt = os.cpu_count() or 4
+        per_worker_threads = max(1, min(2, cpu_cnt // workers))
+        ctx = multiprocessing.get_context("spawn")
+        self.executor = ProcessPoolExecutor(
+            max_workers=workers,
+            mp_context=ctx,
+            initializer=_ocr_mp_worker_init,
+            initargs=(self.detect_inverted, per_worker_threads),
+        )
+        self.workers = workers
+        if hasattr(bridge, "register_process"):
+            bridge.register_process(self.kill_procs)
+            self._registered = True
+        return self.executor
+
+    def close(self, force_kill: bool = False, mark_broken: bool = False) -> None:
+        if mark_broken:
+            self.broken = True
+        ex = self.executor
+        if ex is None:
+            return
+        try:
+            if self._registered and hasattr(bridge, "unregister_process"):
+                bridge.unregister_process(self.kill_procs)
+            self._registered = False
+            if force_kill:
+                self.kill_procs()
+            ex.shutdown(wait=True, cancel_futures=True)
+        finally:
+            self.executor = None
+            self.workers = 0
+
+
 def _run_single_rapidocr(
     path: Path,
     enhance_mode: str = "auto",
@@ -818,6 +913,7 @@ def _run_single_rapidocr(
     auto_deskew: bool = False,
     detect_inverted: bool = False,
     parallel: bool = True,
+    shared_pool: Optional[_SharedOcrPool] = None,
 ) -> Dict[str, Any]:
     """使用 RapidOCR AI 引擎 (PP-OCRv6/v5/v4) + 多进程页级并发 + OpenCV 清晰度增强/纠偏。"""
     import fitz
@@ -864,12 +960,18 @@ def _run_single_rapidocr(
                 else:
                     pages_to_ocr.append(page_idx)
 
-            workers = _compute_ocr_workers(len(pages_to_ocr)) if (parallel and isinstance(engine, _RapidOCRAdapter)) else 1
+            pool_usable = shared_pool is None or not shared_pool.broken
+            workers = (
+                _compute_ocr_workers(len(pages_to_ocr))
+                if (parallel and pool_usable and isinstance(engine, _RapidOCRAdapter))
+                else 1
+            )
             use_mp = workers > 1 and len(pages_to_ocr) >= 3
 
             flags = [mode_label, f"{dpi} DPI"]
             if use_mp:
-                flags.append(f"{workers} 进程并发")
+                shown_w = shared_pool.workers if (shared_pool and shared_pool.workers > 0) else workers
+                flags.append(f"{shown_w} 进程并发")
             if auto_deskew:
                 flags.append("倾斜纠偏")
             if detect_inverted:
@@ -888,10 +990,6 @@ def _run_single_rapidocr(
                     push_heartbeat_log(f"[!] [{path.name}] OCR 任务已由用户中止")
                     return {"status": "cancelled", "msg": "OCR 任务已由用户中止", "data": None}
 
-                cpu_cnt = os.cpu_count() or 4
-                per_worker_threads = max(1, min(2, cpu_cnt // workers))
-                ctx = multiprocessing.get_context("spawn")
-
                 tasks = [
                     (str(path), p_idx, dpi, enhance_mode, auto_deskew)
                     for p_idx in pages_to_ocr
@@ -900,110 +998,108 @@ def _run_single_rapidocr(
                 page_results: Dict[int, Tuple[List[Any], Tuple[int, int], bool]] = {}
                 mp_failed_exc: Optional[Exception] = None
 
-                executor = ProcessPoolExecutor(
-                    max_workers=workers,
-                    mp_context=ctx,
-                    initializer=_ocr_mp_worker_init,
-                    initargs=(detect_inverted, per_worker_threads),
-                )
+                own_pool = shared_pool is None
+                local_pool = _SharedOcrPool(detect_inverted=detect_inverted) if own_pool else shared_pool
+                executor = local_pool.ensure_started(len(pages_to_ocr))
 
-                def _kill_pool_procs():
-                    procs = list((getattr(executor, "_processes", None) or {}).values())
-                    for p in procs:
-                        try:
-                            if p.is_alive():
-                                p.terminate()
-                        except Exception:
-                            pass
-                    for p in procs:
-                        try:
-                            p.join(timeout=0.5)
-                        except Exception:
-                            pass
-
-                aborted_or_failed = False
-                if hasattr(bridge, "register_process"):
-                    bridge.register_process(_kill_pool_procs)
-                try:
-                    futures = [executor.submit(_ocr_mp_worker_page, t) for t in tasks]
-                    if getattr(bridge, "is_cancelled", lambda: False)():
-                        aborted_or_failed = True
-                        for f in futures:
-                            f.cancel()
-                        _kill_pool_procs()
-                        push_heartbeat_log(f"[!] [{path.name}] OCR 任务已由用户中止")
-                        return {"status": "cancelled", "msg": "OCR 任务已由用户中止", "data": None}
-
-                    for fut in as_completed(futures):
+                if executor is None:
+                    use_mp = False
+                else:
+                    aborted = False
+                    broken_pool = False
+                    futures = []
+                    try:
+                        futures = [executor.submit(_ocr_mp_worker_page, t) for t in tasks]
                         if getattr(bridge, "is_cancelled", lambda: False)():
-                            aborted_or_failed = True
+                            aborted = True
                             for f in futures:
                                 f.cancel()
-                            _kill_pool_procs()
+                            local_pool.close(force_kill=True)
                             push_heartbeat_log(f"[!] [{path.name}] OCR 任务已由用户中止")
                             return {"status": "cancelled", "msg": "OCR 任务已由用户中止", "data": None}
 
-                        p_idx, items, img_size, used_enh = fut.result()
-                        page_results[p_idx] = (items, img_size, used_enh)
-                        completed_cnt += 1
-                        if used_enh:
-                            enhanced_pages += 1
-                        if report_page_progress and hasattr(bridge, "update_progress"):
-                            bridge.update_progress(
-                                completed_cnt,
-                                total_pages,
-                                f"{backend_name} {path.name}: 已识别 {completed_cnt}/{total_pages} 页",
-                            )
-                        enh_tag = " [模糊增强]" if used_enh else ""
-                        push_heartbeat_log(
-                            f"⏳ [{path.name}] 并发识别进度: {completed_cnt}/{total_pages} 页 (第 {p_idx + 1} 页 {len(items)} 行{enh_tag})"
-                        )
-                except Exception as mp_err:
-                    aborted_or_failed = True
-                    _kill_pool_procs()
-                    if getattr(bridge, "is_cancelled", lambda: False)():
-                        push_heartbeat_log(f"[!] [{path.name}] OCR 任务已由用户中止")
-                        return {"status": "cancelled", "msg": "OCR 任务已由用户中止", "data": None}
-                    mp_failed_exc = mp_err
-                finally:
-                    if hasattr(bridge, "unregister_process"):
-                        bridge.unregister_process(_kill_pool_procs)
-                    if aborted_or_failed:
-                        _kill_pool_procs()
-                    # 等待子进程彻底退出，避免 Windows 残留文件锁导致下游 TemporaryDirectory [WinError 32]
-                    executor.shutdown(wait=True, cancel_futures=True)
+                        for fut in as_completed(futures):
+                            if getattr(bridge, "is_cancelled", lambda: False)():
+                                aborted = True
+                                for f in futures:
+                                    f.cancel()
+                                local_pool.close(force_kill=True)
+                                push_heartbeat_log(f"[!] [{path.name}] OCR 任务已由用户中止")
+                                return {"status": "cancelled", "msg": "OCR 任务已由用户中止", "data": None}
 
-                if mp_failed_exc is not None:
-                    push_heartbeat_log(f"⚠️ 多进程池异常 ({mp_failed_exc})，自动回退单进程续跑剩余页面...")
+                            p_idx, items, img_size, used_enh = fut.result()
+                            page_results[p_idx] = (items, img_size, used_enh)
+                            completed_cnt += 1
+                            if used_enh:
+                                enhanced_pages += 1
+                            if report_page_progress and hasattr(bridge, "update_progress"):
+                                bridge.update_progress(
+                                    completed_cnt,
+                                    total_pages,
+                                    f"{backend_name} {path.name}: 已识别 {completed_cnt}/{total_pages} 页",
+                                )
+                            enh_tag = " [模糊增强]" if used_enh else ""
+                            push_heartbeat_log(
+                                f"⏳ [{path.name}] 并发识别进度: {completed_cnt}/{total_pages} 页 (第 {p_idx + 1} 页 {len(items)} 行{enh_tag})"
+                            )
+                    except Exception as mp_err:
+                        if getattr(bridge, "is_cancelled", lambda: False)():
+                            aborted = True
+                            for f in futures:
+                                f.cancel()
+                            local_pool.close(force_kill=True)
+                            push_heartbeat_log(f"[!] [{path.name}] OCR 任务已由用户中止")
+                            return {"status": "cancelled", "msg": "OCR 任务已由用户中止", "data": None}
+                        for f in futures:
+                            f.cancel()
+                        if isinstance(mp_err, BrokenProcessPool):
+                            broken_pool = True
+                            local_pool.close(force_kill=True, mark_broken=True)
+                        else:
+                            # 单份文档普通异常不杀共享池，但必须等待本文件在途 future 退出释放文件句柄
+                            try:
+                                futures_wait(futures)
+                            except Exception:
+                                pass
+                            if own_pool:
+                                local_pool.close(force_kill=True)
+                        mp_failed_exc = mp_err
+                    finally:
+                        if own_pool and not aborted and not broken_pool:
+                            local_pool.close(force_kill=False)
+
+                    if mp_failed_exc is not None:
+                        push_heartbeat_log(f"⚠️ 多进程池异常 ({mp_failed_exc})，自动回退单进程续跑剩余页面...")
+                        for p_idx in pages_to_ocr:
+                            if p_idx in page_results:
+                                continue
+                            if getattr(bridge, "is_cancelled", lambda: False)():
+                                push_heartbeat_log(f"[!] [{path.name}] OCR 任务已由用户中止")
+                                return {"status": "cancelled", "msg": "OCR 任务已由用户中止", "data": None}
+                            bgr = _render_pdf_page_bgr(doc[p_idx], dpi)
+                            items, img_size, used_enh = _recognize_page_with_enhancement(
+                                engine, bgr, enhance_mode=enhance_mode, auto_deskew=auto_deskew
+                            )
+                            page_results[p_idx] = (items, img_size, used_enh)
+                            completed_cnt += 1
+                            if used_enh:
+                                enhanced_pages += 1
+                            if report_page_progress and hasattr(bridge, "update_progress"):
+                                bridge.update_progress(
+                                    completed_cnt,
+                                    total_pages,
+                                    f"{backend_name} {path.name}: 已识别 {completed_cnt}/{total_pages} 页",
+                                )
+
+                    # 主进程按页序无损写回透明文本层
                     for p_idx in pages_to_ocr:
-                        if p_idx in page_results:
-                            continue
                         if getattr(bridge, "is_cancelled", lambda: False)():
                             push_heartbeat_log(f"[!] [{path.name}] OCR 任务已由用户中止")
                             return {"status": "cancelled", "msg": "OCR 任务已由用户中止", "data": None}
-                        bgr = _render_pdf_page_bgr(doc[p_idx], dpi)
-                        items, img_size, used_enh = _recognize_page_with_enhancement(
-                            engine, bgr, enhance_mode=enhance_mode, auto_deskew=auto_deskew
-                        )
-                        page_results[p_idx] = (items, img_size, used_enh)
-                        completed_cnt += 1
-                        if used_enh:
-                            enhanced_pages += 1
-                        if report_page_progress and hasattr(bridge, "update_progress"):
-                            bridge.update_progress(
-                                completed_cnt,
-                                total_pages,
-                                f"{backend_name} {path.name}: 已识别 {completed_cnt}/{total_pages} 页",
-                            )
+                        items, img_size, _ = page_results[p_idx]
+                        total_lines += _insert_invisible_text_layer(doc[p_idx], items, img_size)
 
-                # 主进程按页序无损写回透明文本层
-                for p_idx in pages_to_ocr:
-                    if getattr(bridge, "is_cancelled", lambda: False)():
-                        push_heartbeat_log(f"[!] [{path.name}] OCR 任务已由用户中止")
-                        return {"status": "cancelled", "msg": "OCR 任务已由用户中止", "data": None}
-                    items, img_size, _ = page_results[p_idx]
-                    total_lines += _insert_invisible_text_layer(doc[p_idx], items, img_size)
-            else:
+            if not use_mp:
                 for page_idx in range(total_pages):
                     if getattr(bridge, "is_cancelled", lambda: False)():
                         push_heartbeat_log(f"[!] [{path.name}] OCR 任务已由用户中止")
@@ -1243,7 +1339,8 @@ def _run_single_ocr(
     report_page_progress: bool = True,
 ) -> Dict[str, Any]:
     """Tesseract + OCRmyPDF 经典引擎执行入口（保留原签名以兼容外部调用与测试）。"""
-    if ocrmypdf is None:
+    ocr_mod = _get_ocrmypdf()
+    if ocr_mod is None:
         return {"status": "error", "msg": "Tesseract / OCRmyPDF 引擎依赖未就绪", "data": None}
     output_path = path.parent / f"{path.stem}_可搜索.pdf"
     tmp_output_path = output_path.with_name(
@@ -1322,7 +1419,7 @@ def _run_single_ocr(
                 preserved_links_snap = None
 
         with hidden_subprocess_windows():
-            ocrmypdf.ocr(str(path), str(tmp_output_path), **ocr_kwargs)
+            ocr_mod.ocr(str(path), str(tmp_output_path), **ocr_kwargs)
 
         sys.stderr = original_stderr
 
@@ -1445,51 +1542,63 @@ def run_ocr(
         last_output: str = ""
         last_detail: str = ""
 
-        for idx, path in enumerate(file_paths, 1):
-            if getattr(bridge, "is_cancelled", lambda: False)():
-                return {
-                    "status": "cancelled",
-                    "msg": f"任务已中止（已完成 {success_count}/{len(file_paths)} 个）",
-                    "data": {"output_path": str(target if target.is_dir() else target.parent)},
-                }
-            if hasattr(bridge, "update_progress"):
-                bridge.update_progress(idx - 1, len(file_paths), f"OCR {path.name} ({idx}/{len(file_paths)})")
+        # 多文件批量 RapidOCR 懒加载复用同一进程池，避免每份 PDF 重复 spawn 与重载 ONNX 模型
+        batch_pool: Optional[_SharedOcrPool] = (
+            _SharedOcrPool(detect_inverted=invert_flag)
+            if (chosen_engine == "rapidocr" and parallel_flag and len(file_paths) > 1 and isinstance(rapid_engine, _RapidOCRAdapter))
+            else None
+        )
 
-            if chosen_engine == "rapidocr":
-                result = _run_single_rapidocr(
-                    path,
-                    enhance_mode=chosen_enhance,
-                    dpi=resolved_dpi,
-                    skip_existing_text=skip_text_flag,
-                    report_page_progress=(len(file_paths) == 1),
-                    auto_deskew=deskew_flag,
-                    detect_inverted=invert_flag,
-                    parallel=parallel_flag,
-                )
-            else:
-                result = _run_single_ocr(
-                    path,
-                    safe_threads,
-                    skip_existing_text=skip_text_flag,
-                    report_page_progress=(len(file_paths) == 1),
-                )
+        try:
+            for idx, path in enumerate(file_paths, 1):
+                if getattr(bridge, "is_cancelled", lambda: False)():
+                    return {
+                        "status": "cancelled",
+                        "msg": f"任务已中止（已完成 {success_count}/{len(file_paths)} 个）",
+                        "data": {"output_path": str(target if target.is_dir() else target.parent)},
+                    }
+                if hasattr(bridge, "update_progress"):
+                    bridge.update_progress(idx - 1, len(file_paths), f"OCR {path.name} ({idx}/{len(file_paths)})")
 
-            if result.get("status") == "success":
-                success_count += 1
-                last_output = str(result.get("data") or "")
-                last_detail = str(result.get("msg") or "")
-            elif result.get("status") == "cancelled":
-                return {
-                    "status": "cancelled",
-                    "msg": f"任务已中止（已完成 {success_count}/{len(file_paths)} 个）",
-                    "data": {"output_path": str(target if target.is_dir() else target.parent)},
-                }
-            else:
-                failed_msgs.append(f"{path.name}: {result.get('msg', '未知错误')}")
-                if target.is_file():
-                    return result
-            if hasattr(bridge, "update_progress"):
-                bridge.update_progress(idx, len(file_paths), f"OCR 已完成 {idx}/{len(file_paths)}")
+                if chosen_engine == "rapidocr":
+                    result = _run_single_rapidocr(
+                        path,
+                        enhance_mode=chosen_enhance,
+                        dpi=resolved_dpi,
+                        skip_existing_text=skip_text_flag,
+                        report_page_progress=(len(file_paths) == 1),
+                        auto_deskew=deskew_flag,
+                        detect_inverted=invert_flag,
+                        parallel=parallel_flag,
+                        shared_pool=batch_pool,
+                    )
+                else:
+                    result = _run_single_ocr(
+                        path,
+                        safe_threads,
+                        skip_existing_text=skip_text_flag,
+                        report_page_progress=(len(file_paths) == 1),
+                    )
+
+                if result.get("status") == "success":
+                    success_count += 1
+                    last_output = str(result.get("data") or "")
+                    last_detail = str(result.get("msg") or "")
+                elif result.get("status") == "cancelled":
+                    return {
+                        "status": "cancelled",
+                        "msg": f"任务已中止（已完成 {success_count}/{len(file_paths)} 个）",
+                        "data": {"output_path": str(target if target.is_dir() else target.parent)},
+                    }
+                else:
+                    failed_msgs.append(f"{path.name}: {result.get('msg', '未知错误')}")
+                    if target.is_file():
+                        return result
+                if hasattr(bridge, "update_progress"):
+                    bridge.update_progress(idx, len(file_paths), f"OCR 已完成 {idx}/{len(file_paths)}")
+        finally:
+            if batch_pool is not None:
+                batch_pool.close(force_kill=bool(getattr(bridge, "is_cancelled", lambda: False)()))
 
         if success_count == 0:
             return {

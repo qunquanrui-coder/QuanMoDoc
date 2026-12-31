@@ -623,13 +623,24 @@ function relayOutputToTool(selectEl) {
   const targetView = selectEl?.value;
   if (!targetView || !lastRelayPath) return;
 
+  if (targetView === "wsplit" && !/\.(docx|doc)$/i.test(lastRelayPath)) {
+    selectEl.value = "";
+    showToast("Word 目录拆解仅支持 .doc / .docx 文档，无法直接导入当前输出", "warning");
+    return;
+  }
+
   const navItem = document.querySelector(`.nav-item[data-view="${targetView}"]`);
   switchView(targetView, navItem);
 
   if (targetView === "pdfmerge" || targetView === "pipeline") {
-    appendPathsToQueue(targetView, [lastRelayPath]);
+    const stats = { skipped: 0 };
+    const added = appendPathsToQueue(targetView, [lastRelayPath], { stats });
     selectEl.value = "";
-    showToast(`已将输出加入「${TASK_LABELS[targetView] || targetView}」队列`, "info");
+    if (added > 0) {
+      showToast(`已将输出加入「${TASK_LABELS[targetView] || targetView}」队列`, "info");
+    } else if (!stats.skipped) {
+      showToast(`该输出已在「${TASK_LABELS[targetView] || targetView}」队列中`, "info");
+    }
     return;
   }
 
@@ -1398,6 +1409,7 @@ function appendPathsToQueue(queueId, paths, options = {}) {
 }
 
 const pendingQueueHydrateRender = new Set();
+const inflightQueueMeta = new Set();
 
 function naturalCompareNames(a, b) {
   const an = getPathBasename(a).toLowerCase();
@@ -1409,7 +1421,7 @@ function sortFileQueueNatural(queueId) {
   const list = fileQueues[queueId];
   if (!Array.isArray(list) || list.length < 2) return;
   list.sort(naturalCompareNames);
-  renderFileQueue(queueId);
+  renderFileQueue(queueId, true);
   showToast("已按自然数字顺序重排队列", "info");
 }
 
@@ -1461,7 +1473,10 @@ function updateQueueSummary(queueId) {
 
 async function hydrateQueueMeta(queueId, paths) {
   if (!window.pywebview || !window.pywebview.api) return;
-  const missing = paths.filter((p) => !queueMetaCache.has(normalizeQueuePathKey(p)));
+  const missing = paths.filter((p) => {
+    const k = normalizeQueuePathKey(p);
+    return !queueMetaCache.has(k) && !inflightQueueMeta.has(k);
+  });
   if (missing.length === 0) {
     updateQueueSummary(queueId);
     return;
@@ -1469,8 +1484,10 @@ async function hydrateQueueMeta(queueId, paths) {
   let updated = false;
   for (const p of missing) {
     const key = normalizeQueuePathKey(p);
+    if (queueMetaCache.has(key) || inflightQueueMeta.has(key)) continue;
     const inQueue = (fileQueues[queueId] || []).some((x) => normalizeQueuePathKey(x) === key);
     if (!inQueue) continue;
+    inflightQueueMeta.add(key);
     try {
       const res = await invoke("inspect_path", p);
       if (res && res.data) {
@@ -1481,7 +1498,10 @@ async function hydrateQueueMeta(queueId, paths) {
         queueMetaCache.set(key, res.data);
         updated = true;
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      inflightQueueMeta.delete(key);
+    }
   }
   if (updated && (fileQueues[queueId] || []).length > 0) {
     if (queueDragState.fromIdx >= 0) {
@@ -1659,7 +1679,7 @@ function removeQueueItem(queueId, idx) {
   if (!Array.isArray(list) || idx < 0 || idx >= list.length) return;
   const removed = list.splice(idx, 1);
   evictUnusedQueueMeta(removed);
-  renderFileQueue(queueId);
+  renderFileQueue(queueId, true);
 }
 
 function moveQueueItem(queueId, idx, delta) {
@@ -1669,7 +1689,7 @@ function moveQueueItem(queueId, idx, delta) {
   const tmp = list[idx];
   list[idx] = list[target];
   list[target] = tmp;
-  renderFileQueue(queueId);
+  renderFileQueue(queueId, true);
 }
 
 function clearFileQueue(queueId) {
@@ -1677,7 +1697,7 @@ function clearFileQueue(queueId) {
   const prev = fileQueues[queueId];
   fileQueues[queueId] = [];
   evictUnusedQueueMeta(prev);
-  renderFileQueue(queueId);
+  renderFileQueue(queueId, true);
 }
 
 // ---------- PDF 可视化缩略图选页（拆分 / 换页 / 空白页复核） ----------

@@ -519,8 +519,8 @@ class PdfLinkFixTests(unittest.TestCase):
                 self.assertEqual(out_d.xref_get_key(annots[1], "A/D"), ("array", "[1/Fit]"))
 
     def test_v262_api_packaging_and_frontend_contracts(self):
-        self.assertEqual(app_api.APP_VERSION, "2.6.2")
-        self.assertEqual(build_modern.APP_VERSION, "2.6.2")
+        self.assertEqual(app_api.APP_VERSION, "2.7.0")
+        self.assertEqual(build_modern.APP_VERSION, "2.7.0")
         self.assertEqual(app_api.LAZY_MODULE_MAP.get("scan_pdf_links"), "core_pdf_link_fix")
         self.assertEqual(app_api.LAZY_MODULE_MAP.get("run_pdf_link_fix"), "core_pdf_link_fix")
         self.assertIn("scan_pdf_links", app_api.EXCLUSIVE_TASKS)
@@ -535,7 +535,7 @@ class PdfLinkFixTests(unittest.TestCase):
         self.assertIn('id="view-pdflinkfix"', html)
         self.assertIn('data-view="pdflinkfix"', html)
         self.assertIn('data-step="pdflinkfix"', html)
-        self.assertIn("v2.6.2", html)
+        self.assertIn("v2.7.0", html)
         self.assertIn("22 工具", html)
         self.assertIn("scanPdfLinksPreview", js)
         self.assertIn("run_pdf_link_fix", js)

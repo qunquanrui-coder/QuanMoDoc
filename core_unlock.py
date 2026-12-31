@@ -21,16 +21,26 @@ def _process_one_pdf(pdf_path: str, user_pwd: str, allow_empty: bool, keep_suffi
         if getattr(doc, "needs_pass", False):
             if not user_pwd or not doc.authenticate(user_pwd):
                 return {"ok": False, "err": "打开密码错误或未提供"}
-        elif getattr(doc, "is_encrypted", False):
-            authed = False
-            if user_pwd:
-                authed = bool(doc.authenticate(user_pwd))
-            if not authed:
-                if allow_empty:
-                    if not doc.authenticate(""):
-                        return {"ok": False, "err": "空口令授权失败"}
-                else:
-                    return {"ok": False, "err": "文件受限但未允许尝试移除权限"}
+        else:
+            # PyMuPDF 打开仅设所有者权限密码的 PDF 时会自动以空用户口令通过，doc.is_encrypted 恒为 False，
+            # 需改查 metadata['encryption'] 或 trailer /Encrypt 判断是否真实存在权限加密
+            has_owner_enc = bool((doc.metadata or {}).get("encryption"))
+            if not has_owner_enc:
+                try:
+                    has_owner_enc = doc.xref_get_key(-1, "Encrypt")[0] != "null"
+                except Exception:
+                    has_owner_enc = False
+            if has_owner_enc:
+                authed = False
+                if user_pwd:
+                    # MuPDF authenticate 返回 4(owner) 或 6(owner+user) 表示所有者口令匹配
+                    authed = doc.authenticate(user_pwd) in (4, 6)
+                if not authed:
+                    if allow_empty:
+                        if not doc.authenticate(""):
+                            return {"ok": False, "err": "空口令授权失败"}
+                    else:
+                        return {"ok": False, "err": "文件受限但未允许尝试移除权限"}
 
         temp_parent = Path(tmp_dir) if (tmp_dir and keep_suffix) else p.parent
         with tempfile.NamedTemporaryFile(prefix=".unlock-", suffix=".pdf", dir=temp_parent, delete=False) as tf:

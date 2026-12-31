@@ -74,16 +74,23 @@ def run_pdf_cleaner(path_str: str):
                             bridge.update_progress(page_num + 1, total_pages, f"去黑边 {pdf_path.name}: {page_num + 1}/{total_pages} 页")
                         if page_num % 10 == 0:
                             bridge.update_terminal(f"  └─ 正在扫描页面 {page_num + 1}/{total_pages}...")
-                            time.sleep(0.01)
 
                     page = doc[page_num]
-                    page.set_cropbox(page.mediabox)
+                    # 绝不覆盖原 CropBox（避免非零 Y 原点 MediaBox 触发 ValueError 且保护用户裁剪框）
+                    rx0, ry0, rx1, ry1 = page.rect
+                    rw = max(float(rx1 - rx0), 1.0)
+                    rh = max(float(ry1 - ry0), 1.0)
+                    # 对超大画幅/海报页限幅防 OOM，普通 A4 保持 2.0 精度不变
+                    scale = min(2.0, 2400.0 / max(rw, rh))
+                    ratio = scale / 2.0
+                    block_sz = max(11, int(round(51 * ratio)) | 1)
+                    min_cnt_area = max(4.0, 15.0 * ratio * ratio)
 
                     # 直接以灰度无透明通道渲染，避免 RGBA/CMYK/Gray+Alpha 触发 OpenCV 通道数断言崩溃并减少 3 倍内存占用
-                    pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), colorspace=fitz.csGRAY, alpha=False)
+                    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csGRAY, alpha=False)
                     gray = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w)
 
-                    thresh = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 51, 15)
+                    thresh = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, block_sz, 15)
                     contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
                     h_img, w_img = thresh.shape
@@ -91,32 +98,55 @@ def run_pdf_cleaner(path_str: str):
                     edge_dist_y = int(h_img * 0.03)
 
                     valid_x, valid_y = [], []
+                    has_edge_frame = False
 
                     for cnt in contours:
                         x, y, w, h = cv2.boundingRect(cnt)
-                        if w * h < 15:
+                        if w * h < min_cnt_area:
                             continue
-                        if (x <= edge_dist_x or (x + w) >= (w_img - edge_dist_x) or
-                            y <= edge_dist_y or (y + h) >= (h_img - edge_dist_y)):
+                        touches_edge = (
+                            x <= edge_dist_x or (x + w) >= (w_img - edge_dist_x)
+                            or y <= edge_dist_y or (y + h) >= (h_img - edge_dist_y)
+                        )
+                        if touches_edge:
+                            # 触碰页边且明显伸入页内的大框（非四边/L形页边黑框）属于贴边表格/外框，禁止丢弃防整表涂白
+                            if w >= w_img * 0.45 and h >= h_img * 0.25:
+                                touch_l = x <= edge_dist_x
+                                touch_r = (x + w) >= (w_img - edge_dist_x)
+                                touch_t = y <= edge_dist_y
+                                touch_b = (y + h) >= (h_img - edge_dist_y)
+                                has_interior_side = (
+                                    (not touch_l and x > w_img * 0.06)
+                                    or (not touch_r and (x + w) < w_img * 0.94)
+                                    or (not touch_t and y > h_img * 0.06)
+                                    or (not touch_b and (y + h) < h_img * 0.94)
+                                )
+                                if has_interior_side:
+                                    has_edge_frame = True
                             continue
                         valid_x.extend([x, x + w])
                         valid_y.extend([y, y + h])
 
-                    if valid_x and valid_y:
+                    if valid_x and valid_y and not has_edge_frame:
                         min_x, max_x = min(valid_x), max(valid_x)
                         min_y, max_y = min(valid_y), max(valid_y)
 
-                        scale = 2.0
-                        rx0, ry0, rx1, ry1 = page.rect
                         pdf_min_x = max(rx0, rx0 + min_x / scale - 5)
                         pdf_max_x = min(rx1, rx0 + max_x / scale + 5)
                         pdf_min_y = max(ry0, ry0 + min_y / scale - 5)
                         pdf_max_y = min(ry1, ry0 + max_y / scale + 5)
 
-                        r_top = fitz.Rect(rx0, ry0, rx1, pdf_min_y)
-                        r_bottom = fitz.Rect(rx0, pdf_max_y, rx1, ry1)
-                        r_left = fitz.Rect(rx0, pdf_min_y, pdf_min_x, pdf_max_y)
-                        r_right = fitz.Rect(pdf_max_x, pdf_min_y, rx1, pdf_max_y)
+                        # 几何安全护栏：扫描仪黑边只存在于页边窄带，将各侧涂白上限钳制在 15% 页宽/页高，
+                        # 既能清理封面/稀疏旋转页的四边黑影，又确保页面中心 70% 正文区绝不被误涂白
+                        clean_min_x = min(pdf_min_x, rx0 + rw * 0.15)
+                        clean_max_x = max(pdf_max_x, rx1 - rw * 0.15)
+                        clean_min_y = min(pdf_min_y, ry0 + rh * 0.15)
+                        clean_max_y = max(pdf_max_y, ry1 - rh * 0.15)
+
+                        r_top = fitz.Rect(rx0, ry0, rx1, clean_min_y)
+                        r_bottom = fitz.Rect(rx0, clean_max_y, rx1, ry1)
+                        r_left = fitz.Rect(rx0, clean_min_y, clean_min_x, clean_max_y)
+                        r_right = fitz.Rect(clean_max_x, clean_min_y, rx1, clean_max_y)
 
                         try:
                             page.wrap_contents()
@@ -135,13 +165,17 @@ def run_pdf_cleaner(path_str: str):
 
                 # Save first, then publish under a unique name so earlier results
                 # survive both successful reruns and failed writes.
-                with tempfile.TemporaryDirectory(dir=str(output_dir)) as tmpdir:
+                with tempfile.TemporaryDirectory(dir=str(output_dir), ignore_cleanup_errors=True) as tmpdir:
                     temporary_pdf = Path(tmpdir) / "result.pdf"
-                    doc.save(str(temporary_pdf))
+                    try:
+                        doc.save(str(temporary_pdf), deflate=True, garbage=3)
+                    except Exception:
+                        doc.save(str(temporary_pdf))
                     out_path = publish_output(temporary_pdf, out_path)
 
                 success_count += 1
                 last_output_path = out_path
+                bridge.update_progress(idx + 1, len(pdf_files), f"去黑边已完成 {idx + 1}/{len(pdf_files)}")
                 bridge.update_terminal(f"  └─ ✅ 保存成功: {out_path.name}")
             except Exception as file_err:
                 failed_files.append(f"{pdf_path.name}: {file_err}")

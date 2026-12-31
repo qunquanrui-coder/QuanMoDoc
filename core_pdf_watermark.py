@@ -423,6 +423,21 @@ def run_pdf_watermark(
                         size_key = (int(round(rect.width)), int(round(rect.height)))
 
                         if not (is_skipped_page and skip_watermark_on_skipped):
+                            # 必须在 insert_image 之前检测原页是否含全页扫描底图，避免把刚插入的水印图误判为扫描件
+                            page_has_full_scan = False
+                            if underlay and not underlay_scan_warned and (
+                                (chosen_mode == "text" and wm_text) or (chosen_mode == "image" and wm_img is not None)
+                            ):
+                                try:
+                                    page_area = max(float(rect.width) * float(rect.height), 1.0)
+                                    for img_info in page.get_images(full=True):
+                                        img_rects = page.get_image_rects(img_info[0])
+                                        if any((abs(r.width * r.height) / page_area) >= 0.85 for r in img_rects):
+                                            page_has_full_scan = True
+                                            break
+                                except Exception:
+                                    pass
+
                             applied_wm = False
                             if chosen_mode == "text" and wm_text:
                                 png_bytes = wm_cache.get(size_key)
@@ -459,19 +474,11 @@ def run_pdf_watermark(
 
                             if applied_wm:
                                 watermarked_pages += 1
-                                if underlay and not underlay_scan_warned:
-                                    try:
-                                        page_area = max(float(rect.width) * float(rect.height), 1.0)
-                                        for img_info in page.get_images(full=True):
-                                            img_rects = page.get_image_rects(img_info[0])
-                                            if any((abs(r.width * r.height) / page_area) >= 0.85 for r in img_rects):
-                                                underlay_scan_warned = True
-                                                bridge.update_terminal(
-                                                    "  ├─ ⚠️ 检测到扫描件/全页大图：已开启「置于内容底层」，底层水印可能被页面不透明图像遮挡，建议取消底层模式"
-                                                )
-                                                break
-                                    except Exception:
-                                        pass
+                                if page_has_full_scan and not underlay_scan_warned:
+                                    underlay_scan_warned = True
+                                    bridge.update_terminal(
+                                        "  ├─ ⚠️ 检测到扫描件/全页大图：已开启「置于内容底层」，底层水印可能被页面不透明图像遮挡，建议取消底层模式"
+                                    )
 
                         if do_page_num:
                             if is_skipped_page:

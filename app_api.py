@@ -24,7 +24,7 @@ import bridge
 _logger = logging.getLogger("app_api")
 _ORIGINAL_POPEN = subprocess.Popen
 
-APP_VERSION = "2.6.2"
+APP_VERSION = "2.7.0"
 
 # 按接口名延迟加载对应核心模块，避免应用启动时一次性导入全部重型库
 LAZY_MODULE_MAP = {
@@ -960,9 +960,11 @@ class AppApi:
         is_long_task = func_name.startswith("run_") or func_name in EXCLUSIVE_TASKS
         com_initialized = False
         acquired_global = False
+        acquired_com = False
 
         try:
             _logger.info("Starting API task: %s", func_name)
+            # 先非阻塞检查全局长任务互斥锁，避免重复触发的 COM 任务在 _com_lock 上静默排队
             if is_long_task:
                 acquired_global = _global_task_lock.acquire(blocking=False)
                 if not acquired_global:
@@ -971,6 +973,21 @@ class AppApi:
                         "msg": "当前已有任务正在运行，请等待完成或先点击「停止任务」",
                         "data": None,
                     }
+
+            if need_com:
+                if func_name == "get_word_outline":
+                    acquired_com = _com_lock.acquire(blocking=False)
+                    if not acquired_com:
+                        return {
+                            "status": "error",
+                            "msg": "当前已有 Office 任务正在运行，请等待完成后再分析大纲",
+                            "data": None,
+                        }
+                else:
+                    _com_lock.acquire()
+                    acquired_com = True
+
+            if is_long_task:
                 should_init_progress = False
                 with _run_state_lock:
                     if _active_run_tasks == 0:
@@ -999,6 +1016,13 @@ class AppApi:
             }
 
         finally:
+            if com_initialized:
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+            if acquired_com:
+                _com_lock.release()
             if is_long_task and acquired_global:
                 should_clear_progress = False
                 with _run_state_lock:
@@ -1009,28 +1033,8 @@ class AppApi:
                 if should_clear_progress:
                     bridge.update_progress(0, 0, "")
                 _global_task_lock.release()
-            if com_initialized:
-                try:
-                    pythoncom.CoUninitialize()
-                except Exception:
-                    pass
             gc.collect()
 
     @staticmethod
     def _execute_with_guard(func_name, func, *args, **kwargs):
-        if func_name in COM_TASKS:
-            if func_name == "get_word_outline":
-                if not _com_lock.acquire(blocking=False):
-                    return {
-                        "status": "error",
-                        "msg": "当前已有 Office 任务正在运行，请等待完成后再分析大纲",
-                        "data": None,
-                    }
-                try:
-                    return AppApi._run_function(func_name, func, *args, **kwargs)
-                finally:
-                    _com_lock.release()
-            with _com_lock:
-                return AppApi._run_function(func_name, func, *args, **kwargs)
-
         return AppApi._run_function(func_name, func, *args, **kwargs)

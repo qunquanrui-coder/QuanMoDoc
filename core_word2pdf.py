@@ -193,15 +193,16 @@ def run_word2pdf(
     ComManager.init()
 
     word: Optional[Any] = None
+    word_prog_id: str = "Word.Application"
     excel: Optional[Any] = None
     doc: Optional[Any] = None
     wb: Optional[Any] = None
     saved_word_opts: Dict[str, Any] = {}
 
     def _ensure_word():
-        nonlocal word, saved_word_opts
+        nonlocal word, word_prog_id, saved_word_opts
         if word is None:
-            word, _ = com_office.dispatch_word_app(win32com.client.DispatchEx)
+            word, word_prog_id = com_office.dispatch_word_app(win32com.client.DispatchEx)
             word.Visible = 0
             word.DisplayAlerts = 0
             try:
@@ -274,12 +275,11 @@ def run_word2pdf(
                 if src.suffix.lower() in (".doc", ".docx"):
                     word_app = _ensure_word()
                     heartbeat_state["stage"] = "打开 Word 文档"
-                    doc = word_app.Documents.Open(
+                    doc = com_office.open_word_document(
+                        word_app,
                         str(src.resolve()),
-                        ConfirmConversions=False,
-                        ReadOnly=True,
-                        AddToRecentFiles=False,
-                        PasswordDocument="",
+                        read_only=True,
+                        prog_id=word_prog_id,
                     )
                     _export_word_document(
                         doc,
@@ -295,12 +295,24 @@ def run_word2pdf(
                 else:
                     excel_app = _ensure_excel()
                     heartbeat_state["stage"] = "打开 Excel 工作簿"
-                    wb = excel_app.Workbooks.Open(
-                        str(src.resolve()),
-                        UpdateLinks=0,
-                        ReadOnly=True,
-                        Password="",
-                    )
+                    try:
+                        wb = excel_app.Workbooks.Open(
+                            str(src.resolve()),
+                            UpdateLinks=0,
+                            ReadOnly=True,
+                            Password="__QUANMO_NO_PWD__",
+                            WriteResPassword="__QUANMO_NO_PWD__",
+                        )
+                    except Exception as open_exc:
+                        if 0x80020006 in com_office._collect_candidate_hresults(open_exc):
+                            wb = excel_app.Workbooks.Open(
+                                str(src.resolve()),
+                                UpdateLinks=0,
+                                ReadOnly=True,
+                                Password="__QUANMO_NO_PWD__",
+                            )
+                        else:
+                            raise
                     if excel_fit_width:
                         heartbeat_state["stage"] = "设置宽表自适应 1 页宽"
                         try:

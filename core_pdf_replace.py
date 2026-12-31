@@ -86,19 +86,73 @@ def _unique_output_path(path: Path) -> Path:
 
 def _save_pdf_safely(pdf_doc: fitz.Document, output_path: Path) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".pdf_replace_", dir=str(output_path.parent)) as tmp_dir:
+    with tempfile.TemporaryDirectory(
+        prefix=".pdf_replace_", dir=str(output_path.parent), ignore_cleanup_errors=True
+    ) as tmp_dir:
         tmp_out = Path(tmp_dir) / output_path.name
-        pdf_doc.save(str(tmp_out), garbage=4, deflate=True)
+        try:
+            pdf_doc.save(str(tmp_out), garbage=4, deflate=True)
+        except Exception:
+            pdf_doc.save(str(tmp_out))
         return publish_output(tmp_out, output_path)
 
 
 # ---------------------------------------------------------
 # PDF 目录 / 书签保护
 # ---------------------------------------------------------
+def _resolve_named_page_0based(pdf_doc: fitz.Document, named_dests: dict, nd_name: str, fallback_1based: int = -1) -> int:
+    page_count = len(pdf_doc)
+    if nd_name:
+        try:
+            r_pno, _rx, _ry = pdf_doc.resolve_link(f"#nameddest={nd_name}")
+            if isinstance(r_pno, int) and not isinstance(r_pno, bool) and 0 <= r_pno < page_count:
+                return r_pno
+        except Exception:
+            pass
+        if named_dests:
+            info = named_dests.get(nd_name) or named_dests.get(f"/{nd_name}") or named_dests.get(nd_name.lstrip("/"))
+            if isinstance(info, dict):
+                np = info.get("page")
+                if isinstance(np, int) and not isinstance(np, bool) and 0 <= np < page_count:
+                    return np
+    if isinstance(fallback_1based, int) and not isinstance(fallback_1based, bool) and 1 <= fallback_1based <= page_count:
+        return fallback_1based - 1
+    return -1
+
+
 def _snapshot_toc(pdf_doc: fitz.Document) -> list:
-    """保存原 PDF 的目录/书签，避免 delete_page + insert_pdf 后书签目标丢失。"""
+    """保存原 PDF 的目录/书签，提前将 Word/WPS 命名目标 (LINK_NAMED) 转为标准页码跳转 (LINK_GOTO)。"""
     try:
-        return copy.deepcopy(pdf_doc.get_toc(simple=False) or [])
+        raw_toc = copy.deepcopy(pdf_doc.get_toc(simple=False) or [])
+        if not raw_toc:
+            return []
+        try:
+            named_dests = pdf_doc.resolve_names() or {}
+        except Exception:
+            named_dests = {}
+        page_count = len(pdf_doc)
+        normalized: list = []
+        for item in raw_toc:
+            row = list(item)
+            if len(row) >= 4 and isinstance(row[3], dict):
+                dest = dict(row[3])
+                kind = dest.get("kind")
+                if kind == fitz.LINK_NAMED:
+                    nd = str(dest.get("nameddest") or "").strip()
+                    p0 = _resolve_named_page_0based(pdf_doc, named_dests, nd, row[2] if len(row) >= 3 else -1)
+                    dest.pop("nameddest", None)
+                    dest.pop("xref", None)
+                    if 0 <= p0 < page_count:
+                        dest["kind"] = fitz.LINK_GOTO
+                        dest["page"] = p0
+                        row[2] = p0 + 1
+                    else:
+                        dest["kind"] = fitz.LINK_NONE
+                        dest.pop("page", None)
+                        row[2] = -1
+                row[3] = dest
+            normalized.append(row)
+        return normalized
     except Exception as exc:
         try:
             bridge.update_terminal(f"[!] 读取原 PDF 目录失败，将继续换页但不修复目录: {exc}")
@@ -108,13 +162,22 @@ def _snapshot_toc(pdf_doc: fitz.Document) -> list:
 
 
 def _clean_toc_for_set(toc: list) -> list:
-    """去掉旧目录项里的 xref，避免把已删除页面的旧对象号重新写回。"""
+    """去掉旧目录项里的 xref 与 nameddest，并将残留 LINK_NAMED 规范为 LINK_GOTO 防止 set_toc 清空书签。"""
     cleaned: list = []
     for item in toc:
         row = list(item)
         if len(row) >= 4 and isinstance(row[3], dict):
             dest = dict(row[3])
             dest.pop("xref", None)
+            if dest.get("kind") == fitz.LINK_NAMED:
+                dest.pop("nameddest", None)
+                p1 = row[2] if len(row) >= 3 and isinstance(row[2], int) and not isinstance(row[2], bool) else -1
+                if p1 >= 1:
+                    dest["kind"] = fitz.LINK_GOTO
+                    dest["page"] = p1 - 1
+                else:
+                    dest["kind"] = fitz.LINK_NONE
+                    dest.pop("page", None)
             row[3] = dest
         cleaned.append(row)
     return cleaned
@@ -185,7 +248,7 @@ def _restore_toc(pdf_doc: fitz.Document, toc: list, target_pages: list[int] | No
     toc_to_set = _clean_toc_for_set(toc_to_set)
 
     try:
-        pdf_doc.set_toc(toc_to_set)
+        pdf_doc.set_toc(toc_to_set, collapse=0)
         try:
             bridge.update_terminal("  ├─ 已保留并修复原 PDF 目录/书签跳转")
         except Exception:
@@ -194,7 +257,7 @@ def _restore_toc(pdf_doc: fitz.Document, toc: list, target_pages: list[int] | No
         # 详细目录写入失败时，退回简单目录，至少保证左侧目录能点到正确页。
         try:
             simple_toc = [[row[0], row[1], row[2]] for row in toc_to_set if len(row) >= 3]
-            pdf_doc.set_toc(simple_toc)
+            pdf_doc.set_toc(simple_toc, collapse=0)
             try:
                 bridge.update_terminal(f"  ├─ 已用兼容模式修复目录/书签跳转: {exc}")
             except Exception:
@@ -208,15 +271,31 @@ def _restore_toc(pdf_doc: fitz.Document, toc: list, target_pages: list[int] | No
 
 
 def _snapshot_links_to_replaced_pages(pdf_doc: fitz.Document, target_pages: list[int]) -> list:
-    """Keep internal links on surviving pages whose targets will be deleted."""
+    """Keep internal links (both LINK_GOTO and Word/WPS LINK_NAMED) on surviving pages whose targets will be deleted."""
     target_set = set(target_pages)
+    try:
+        named_dests = pdf_doc.resolve_names() or {}
+    except Exception:
+        named_dests = {}
     links = []
     for page_index in range(len(pdf_doc)):
         if page_index in target_set:
             continue
         for link in pdf_doc[page_index].get_links():
-            if link.get("kind") == fitz.LINK_GOTO and link.get("page") in target_set:
+            kind = link.get("kind")
+            if kind == fitz.LINK_GOTO and link.get("page") in target_set:
                 links.append((page_index, copy.deepcopy(link)))
+            elif kind == fitz.LINK_NAMED:
+                nd = str(link.get("name") or link.get("nameddest") or "").strip()
+                p0 = _resolve_named_page_0based(pdf_doc, named_dests, nd, -1)
+                if p0 in target_set:
+                    norm_link = copy.deepcopy(link)
+                    norm_link["kind"] = fitz.LINK_GOTO
+                    norm_link["page"] = p0
+                    norm_link.pop("name", None)
+                    norm_link.pop("nameddest", None)
+                    norm_link.pop("uri", None)
+                    links.append((page_index, norm_link))
     return links
 
 
@@ -233,18 +312,30 @@ def _restore_links_to_replaced_pages(
         destination = old_link["page"]
         if count_changed:
             destination = start + min(destination - start, inserted_count - 1)
-        link = dict(old_link)
-        link["page"] = destination
-        link.pop("xref", None)
-        link.pop("id", None)
         page = pdf_doc[source]
+        visual_from = old_link.get("from")
         already_present = any(
             existing.get("kind") == fitz.LINK_GOTO
             and existing.get("page") == destination
-            and existing.get("from") == link.get("from")
+            and existing.get("from") == visual_from
             for existing in page.get_links()
         )
         if not already_present:
+            link = dict(old_link)
+            link["kind"] = fitz.LINK_GOTO
+            link["page"] = destination
+            link.pop("xref", None)
+            link.pop("id", None)
+            link.pop("name", None)
+            link.pop("nameddest", None)
+            # page.get_links() 返回旋转后的视觉坐标，page.insert_link() 需要未旋转页面坐标，必须乘 derotation_matrix 防止二次旋转漂移
+            if visual_from is not None and int(getattr(page, "rotation", 0) or 0) % 360 != 0:
+                link["from"] = (fitz.Rect(visual_from) * page.derotation_matrix).normalize()
+            to_pt = link.get("to")
+            if to_pt is not None and 0 <= destination < len(pdf_doc):
+                dst_page = pdf_doc[destination]
+                if int(getattr(dst_page, "rotation", 0) or 0) % 360 != 0:
+                    link["to"] = fitz.Point(to_pt) * dst_page.derotation_matrix
             # If this fails, propagate the error instead of silently publishing
             # an output with broken cross-references.
             page.insert_link(link)
@@ -426,14 +517,36 @@ def _infer_filename_image_mapping(source_path: Path, source_pages_text: str) -> 
     return sorted(mapping, key=lambda item: item[0])
 
 
-def _make_image_page(pdf_doc: fitz.Document, image_path: Path, rect: fitz.Rect) -> None:
+def _prepare_image_stream(image_path: Path) -> bytes:
+    """
+    准备用于嵌入 PDF 的图片字节流：
+    - 无 EXIF 旋转且为 RGB/L 的 JPEG 直接原流零损嵌入（彻底消除 JPEG->PNG 的 6x~35x 体积膨胀与编码耗时）；
+    - 带 EXIF 旋转的 JPEG 校正方向后高质量 JPEG (Q95, 4:4:4) 写回；
+    - PNG / WebP / TIFF / BMP 统一校正方向、透明补白后保存为 PNG。
+    """
     import io
     from PIL import Image, ImageOps
 
-    page = pdf_doc.new_page(width=rect.width, height=rect.height)
-    page.draw_rect(page.rect, color=None, fill=(1, 1, 1))
-    # 统一经 Pillow 校正 EXIF 方向、兼容 WebP/TIFF/透明图补白，避免 PyMuPDF 报 FzErrorFormat 或旋转错误
     with Image.open(image_path) as im:
+        # 按实际解码格式判定 JPEG（而非仅凭后缀），防止微信/浏览器把 WebP 或透明 PNG 存为 .jpg 导致 MuPDF 报错或透明变黑
+        is_jpeg = (im.format or "").upper() == "JPEG"
+        if is_jpeg:
+            orientation = None
+            try:
+                orientation = im.getexif().get(274)
+            except Exception:
+                orientation = None
+            if im.mode in ("RGB", "L") and orientation in (None, 1):
+                return image_path.read_bytes()
+            im = ImageOps.exif_transpose(im)
+            out = im if im.mode in ("RGB", "L") else im.convert("RGB")
+            buf = io.BytesIO()
+            save_kw = {"format": "JPEG", "quality": 95}
+            if out.mode == "RGB":
+                save_kw["subsampling"] = 0
+            out.save(buf, **save_kw)
+            return buf.getvalue()
+
         im = ImageOps.exif_transpose(im)
         if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
             rgba = im.convert("RGBA")
@@ -444,7 +557,19 @@ def _make_image_page(pdf_doc: fitz.Document, image_path: Path, rect: fitz.Rect) 
             out = im.convert("RGB")
         buf = io.BytesIO()
         out.save(buf, format="PNG")
-        page.insert_image(page.rect, stream=buf.getvalue(), keep_proportion=True)
+        return buf.getvalue()
+
+
+def _make_image_page(
+    pdf_doc: fitz.Document,
+    image_path: Path,
+    rect: fitz.Rect,
+    stream_bytes: bytes | None = None,
+) -> None:
+    page = pdf_doc.new_page(width=rect.width, height=rect.height)
+    page.draw_rect(page.rect, color=None, fill=(1, 1, 1))
+    data = stream_bytes if stream_bytes is not None else _prepare_image_stream(image_path)
+    page.insert_image(page.rect, stream=data, keep_proportion=True)
 
 
 def _build_replacement_doc(source_path: Path, source_pages_text: str, target_rects: list[fitz.Rect]) -> fitz.Document:
@@ -485,9 +610,10 @@ def _build_replacement_doc(source_path: Path, source_pages_text: str, target_rec
 
         elif suffix in IMAGE_SUFFIXES:
             repeat_count = max(1, len(target_rects))
+            cached_stream = _prepare_image_stream(source_path)
             for idx in range(repeat_count):
                 rect = target_rects[min(idx, len(target_rects) - 1)]
-                _make_image_page(replacement, source_path, rect)
+                _make_image_page(replacement, source_path, rect, stream_bytes=cached_stream)
 
         else:
             raise ValueError("替换来源仅支持 PDF、图片文件或图片文件夹")

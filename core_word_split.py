@@ -73,48 +73,69 @@ class WordSplitterEngine:
     def scan_outline(self, doc_path: Path) -> Dict[int, int]:
         level_counts: Dict[int, int] = {}
         
-        # 1. 优先使用 python-docx 极速扫描 (强化了对中文样式的泛化识别)
+        # 1. 优先使用 python-docx 极速扫描 (强化了对中文样式与多层样式继承链的识别，段落级 w:outlineLvl 优先级最高)
         if DOCX_AVAILABLE and doc_path.suffix.lower() == '.docx':
             try:
                 doc = DocxDocument(str(doc_path))
                 for para in doc.paragraphs:
+                    if not para.text.strip():
+                        continue
                     lvl: Optional[int] = None
-                    
-                    # 尝试强制从样式名提取 (兼容不规范的标书排版)
-                    if para.style and para.style.name:
-                        s_name = para.style.name.replace(" ", "")
-                        m = re.fullmatch(r'(?:Heading|标题)(\d+)', s_name, re.IGNORECASE)
-                        if m:
-                            lvl = int(m.group(1))
-                    
-                    # 尝试从段落 XML 及样式继承链提取 w:outlineLvl（兼容中文模板自定义样式）
-                    if not lvl:
-                        pPr = getattr(para._element, 'pPr', None)
-                        if pPr is not None:
-                            outline = pPr.find(qn('w:outlineLvl'))
-                            if outline is not None:
-                                try: lvl = int(outline.val) + 1
-                                except ValueError: pass
-                    if not lvl and para.style is not None:
-                        seen_styles = set()
+                    explicit_body = False
+
+                    # 1a) 段落级显式 w:outlineLvl 最高优先级（0..8 -> 1..9；>=9 表示强制降级为正文，绝不回落样式名）
+                    pPr = getattr(para._element, 'pPr', None)
+                    if pPr is not None:
+                        outline = pPr.find(qn('w:outlineLvl'))
+                        if outline is not None:
+                            raw_val_str = outline.get(qn('w:val'))
+                            if raw_val_str is not None:
+                                try:
+                                    raw_v = int(raw_val_str)
+                                    if 0 <= raw_v <= 8:
+                                        lvl = raw_v + 1
+                                    else:
+                                        explicit_body = True
+                                except ValueError:
+                                    pass
+
+                    # 1b) 沿样式继承链提取 w:outlineLvl 与内置样式名（使用底层 XML 元素作访问集，避免 id() 复用截断深层继承链）
+                    if not lvl and not explicit_body and para.style is not None:
+                        seen_style_els = set()
                         cur_style = para.style
-                        while cur_style is not None and id(cur_style) not in seen_styles:
-                            seen_styles.add(id(cur_style))
+                        while cur_style is not None:
                             st_elem = getattr(cur_style, '_element', None)
-                            st_pPr = st_elem.find(qn('w:pPr')) if st_elem is not None else None
+                            if st_elem is None or st_elem in seen_style_els:
+                                break
+                            seen_style_els.add(st_elem)
+
+                            st_pPr = st_elem.find(qn('w:pPr'))
                             if st_pPr is not None:
                                 outline = st_pPr.find(qn('w:outlineLvl'))
                                 if outline is not None:
-                                    try:
-                                        val = int(outline.val) + 1
-                                        if 1 <= val <= 9:
-                                            lvl = val
+                                    raw_val_str = outline.get(qn('w:val'))
+                                    if raw_val_str is not None:
+                                        try:
+                                            raw_v = int(raw_val_str)
+                                            if 0 <= raw_v <= 8:
+                                                lvl = raw_v + 1
+                                            else:
+                                                explicit_body = True
                                             break
-                                    except ValueError:
-                                        pass
+                                        except ValueError:
+                                            pass
+
+                            s_name = (getattr(cur_style, 'name', '') or '').replace(" ", "")
+                            m = re.fullmatch(r'(?:Heading|标题)(\d+)', s_name, re.IGNORECASE)
+                            if m:
+                                val = int(m.group(1))
+                                if 1 <= val <= 9:
+                                    lvl = val
+                                    break
+
                             cur_style = getattr(cur_style, 'base_style', None)
-                                
-                    if lvl and 1 <= lvl <= 9 and para.text.strip():
+
+                    if lvl and 1 <= lvl <= 9:
                         level_counts[lvl] = level_counts.get(lvl, 0) + 1
             except Exception as e:
                 print(f"[Warn] docx 极速引擎解析失败，准备降级: {e}")
@@ -128,13 +149,11 @@ class WordSplitterEngine:
                 word, matched_prog = com_office.dispatch_word_app(win32.DispatchEx)
                 word.Visible = False
                 saved_opts = self._apply_speed_hacks(word, prog_id=matched_prog)
-                doc = word.Documents.Open(
+                doc = com_office.open_word_document(
+                    word,
                     str(doc_path.resolve()),
-                    ConfirmConversions=False,
-                    ReadOnly=True,
-                    AddToRecentFiles=False,
-                    PasswordDocument="",
-                    WritePasswordDocument="",
+                    read_only=True,
+                    prog_id=matched_prog,
                 )
 
                 for lvl in range(1, 10):
@@ -182,13 +201,11 @@ class WordSplitterEngine:
             word.Visible = False
             saved_opts = self._apply_speed_hacks(word, prog_id=matched_prog)
 
-            source_doc = word.Documents.Open(
+            source_doc = com_office.open_word_document(
+                word,
                 str(doc_path.resolve()),
-                ConfirmConversions=False,
-                ReadOnly=True,
-                AddToRecentFiles=False,
-                PasswordDocument="",
-                WritePasswordDocument="",
+                read_only=True,
+                prog_id=matched_prog,
             )
             doc_end_pos = source_doc.Range().End
 
@@ -261,11 +278,15 @@ class WordSplitterEngine:
                 for attempt in range(max_retries):
                     new_doc: Any = None
                     try:
-                        source_doc.Range(start_pos, end_pos).Copy()
-                        time.sleep(0.5)
-
                         new_doc = word.Documents.Add()
-                        new_doc.Range().PasteAndFormat(16)
+                        src_rng = source_doc.Range(start_pos, end_pos)
+                        # 优先通过 FormattedText 进程内直写（零剪贴板竞态、免 0.5s 睡眠），异常时安全回退剪贴板粘贴
+                        try:
+                            new_doc.Range().FormattedText = src_rng.FormattedText
+                        except Exception:
+                            src_rng.Copy()
+                            time.sleep(0.2)
+                            new_doc.Range().PasteAndFormat(16)
 
                         # 仅当首段为空回车且不含表格/图片时清理头部空段落，避免误删标题
                         try:
