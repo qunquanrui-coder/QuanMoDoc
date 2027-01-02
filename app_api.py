@@ -24,7 +24,7 @@ import bridge
 _logger = logging.getLogger("app_api")
 _ORIGINAL_POPEN = subprocess.Popen
 
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.8.0"
 
 # 按接口名延迟加载对应核心模块，避免应用启动时一次性导入全部重型库
 LAZY_MODULE_MAP = {
@@ -39,8 +39,15 @@ LAZY_MODULE_MAP = {
     "run_word_merge": "core_word_merge",
     "run_word_format": "core_word_format",
     "preview_word_format": "core_word_format",
+    "preview_word_replace": "core_word_replace",
+    "run_word_replace": "core_word_replace",
     "run_tender_check": "core_tender_check",
     "run_tender_sanitize": "core_tender_check",
+    "run_tender_index_locate": "core_tender_index",
+    "run_tender_index_verify": "core_tender_index",
+    "read_pdf_bookmarks": "core_pdf_bookmark",
+    "export_pdf_bookmarks_excel": "core_pdf_bookmark",
+    "run_pdf_bookmark_apply": "core_pdf_bookmark",
     "run_unlock": "core_unlock",
     "run_compress": "core_compress",
     "run_img2pdf": "core_img2pdf",
@@ -79,6 +86,14 @@ _FILE_FILTERS = {
     "diff": {
         "webview": ("Word Excel 与 PDF 文档 (*.docx;*.xlsx;*.pdf)", "Word 文档 (*.docx)", "Excel 工作簿 (*.xlsx)", "PDF 文档 (*.pdf)", "所有文件 (*.*)"),
         "tk": [("Word Excel 与 PDF 文档", "*.docx *.xlsx *.pdf"), ("Word 文档", "*.docx"), ("Excel 工作簿", "*.xlsx"), ("PDF 文档", "*.pdf"), ("所有文件", "*.*")],
+    },
+    "docx": {
+        "webview": ("Word 文档 (*.docx)", "所有文件 (*.*)"),
+        "tk": [("Word 文档", "*.docx"), ("所有文件", "*.*")],
+    },
+    "docx_xlsx": {
+        "webview": ("Word 与 Excel 表格 (*.docx;*.xlsx)", "Word 文档 (*.docx)", "Excel 工作簿 (*.xlsx)", "所有文件 (*.*)"),
+        "tk": [("Word 与 Excel 表格", "*.docx *.xlsx"), ("Word 文档", "*.docx"), ("Excel 工作簿", "*.xlsx"), ("所有文件", "*.*")],
     },
     "tender": {
         "webview": ("标书文档 (*.docx;*.pdf;*.doc)", "Word 文档 (*.docx;*.doc)", "PDF 文档 (*.pdf)", "所有文件 (*.*)"),
@@ -862,6 +877,8 @@ COM_TASKS = {
 EXCLUSIVE_TASKS = {
     "preview_pdf_blank_pages",
     "scan_pdf_links",
+    "preview_word_replace",
+    "export_pdf_bookmarks_excel",
 }
 
 RAW_RETURN_TASKS = {

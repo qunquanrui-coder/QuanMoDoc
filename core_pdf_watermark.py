@@ -3,9 +3,10 @@
 import io
 import math
 import os
+import re
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import fitz
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -57,6 +58,154 @@ def _parse_hex_color(color_str: str) -> Tuple[int, int, int]:
 
 
 _VALID_STAMP_POSITIONS = {"center", "top_right", "bottom_right", "top_left", "bottom_left"}
+
+
+def _is_ascii_digits(s: str) -> bool:
+    return bool(s) and s.isascii() and s.isdigit()
+
+
+def _parse_page_range_set(spec: str, total_pages: int, validate_only: bool = False) -> Optional[Set[int]]:
+    """
+    解析用户输入的页码范围（支持 `1,3,5-8,10-` 开区间），返回 0-based 页面索引集合；留空返回 None 表示不限。
+    validate_only=True 时仅校验语法，不分配大页码集合。
+    """
+    raw = str(spec or "").strip()
+    if not raw:
+        return None
+    norm = (
+        raw.replace("，", ",")
+        .replace("、", ",")
+        .replace("；", ",")
+        .replace(";", ",")
+        .replace("—", "-")
+        .replace("–", "-")
+        .replace("－", "-")
+        .replace("~", "-")
+        .replace("～", "-")
+    )
+    tokens = [p.strip() for p in norm.split(",") if p.strip()]
+    if not tokens:
+        raise ValueError(f"页码范围格式无效: {raw}")
+
+    result: Set[int] = set()
+    for tok in tokens:
+        if "-" in tok:
+            ab = tok.split("-", 1)
+            left_s, right_s = ab[0].strip(), ab[1].strip()
+            if not _is_ascii_digits(left_s):
+                raise ValueError(f"页码范围格式无效: {tok}")
+            a = int(left_s)
+            if a < 1:
+                raise ValueError(f"页码必须大于等于 1: {tok}")
+            if right_s == "":
+                # 支持开区间 `10-` 表示第 10 页至末页
+                if not validate_only and a <= total_pages:
+                    for pno in range(a, total_pages + 1):
+                        result.add(pno - 1)
+            else:
+                if not _is_ascii_digits(right_s):
+                    raise ValueError(f"页码范围格式无效: {tok}")
+                b = int(right_s)
+                if b < 1 or a > b:
+                    raise ValueError(f"页码范围顺序无效: {tok}")
+                if not validate_only:
+                    for pno in range(a, min(b, total_pages) + 1):
+                        result.add(pno - 1)
+        else:
+            if not _is_ascii_digits(tok):
+                raise ValueError(f"页码格式无效: {tok}")
+            pno = int(tok)
+            if pno < 1:
+                raise ValueError(f"页码必须大于等于 1: {tok}")
+            if not validate_only and pno <= total_pages:
+                result.add(pno - 1)
+    return None if validate_only else result
+
+
+def _prepare_cross_seal_rgba(image_path: Path, opacity: float) -> Image.Image:
+    """
+    加载公章图并处理透明背景：
+    - 若原图无有效透明像素（如白底红章 JPG 或全不透明白底 PNG 截图），自动将近白背景抠成透明，防止白框遮挡正文；
+    - 裁掉四周多余透明留白；若裁剪后无有效图案则抛出明确错误；
+    - 按指定 opacity 缩放 Alpha 通道。
+    """
+    import numpy as np
+
+    with Image.open(image_path) as raw:
+        im = ImageOps.exif_transpose(raw)
+        had_alpha = im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info)
+        rgba = im.convert("RGBA")
+
+    arr = np.array(rgba)
+    has_real_alpha = had_alpha and bool(np.any(arr[:, :, 3] < 250))
+    if not has_real_alpha:
+        # 对白底图（含全不透明白底 PNG 截图）执行柔和去白底
+        r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        white_bg = (r >= 235) & (g >= 235) & (b >= 235)
+        arr[white_bg, 3] = 0
+        near_white = (~white_bg) & (r >= 215) & (g >= 215) & (b >= 215)
+        if np.any(near_white):
+            min_rgb = np.minimum(np.minimum(r[near_white], g[near_white]), b[near_white]).astype(np.float32)
+            fade = np.clip((235.0 - min_rgb) / 20.0, 0.0, 1.0)
+            arr[near_white, 3] = (arr[near_white, 3].astype(np.float32) * fade).astype(np.uint8)
+
+    # 裁剪透明边缘，并拦截全白/全透明空印章图
+    alpha_nz = np.argwhere(arr[:, :, 3] > 8)
+    if alpha_nz.size == 0:
+        raise ValueError("公章图片未检测到有效印章图案（全白或全透明），请更换清晰的红章图片")
+    y0, x0 = alpha_nz.min(axis=0)
+    y1, x1 = alpha_nz.max(axis=0) + 1
+    arr = arr[y0:y1, x0:x1]
+
+    if opacity < 0.999:
+        arr[:, :, 3] = np.clip(np.round(arr[:, :, 3].astype(np.float32) * opacity), 0, 255).astype(np.uint8)
+
+    return Image.fromarray(arr, mode="RGBA")
+
+
+def _build_cross_seal_slices(seal_rgba: Image.Image, num_slices: int) -> List[bytes]:
+    """将一枚公章按参与页数 num_slices 竖向等分为 num_slices 条高清 PNG 切片（高度有界防 OOM）。"""
+    n = max(2, int(num_slices))
+    sw, sh = seal_rgba.size
+    # 确保每页切片至少 6 px 宽，防止厚标书切片宽度归零；同时将高度上限钳制在 2048px 防止极窄印章/巨厚文档内存溢出
+    min_total_w = n * 6
+    work = seal_rgba
+    if sw < min_total_w:
+        scale = min_total_w / float(max(1, sw))
+        new_w = max(min_total_w, int(round(sw * scale)))
+        new_h = max(16, min(2048, max(sh, int(round(sh * scale)))))
+        work = seal_rgba.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    elif sh > 2048:
+        work = seal_rgba.resize((sw, 2048), Image.Resampling.LANCZOS)
+    w, h = work.size
+    slices: List[bytes] = []
+    for i in range(n):
+        x0 = int(round(i * w / float(n)))
+        x1 = int(round((i + 1) * w / float(n)))
+        if x1 <= x0:
+            x1 = min(w, x0 + 1)
+        crop = work.crop((x0, 0, x1, h))
+        buf = io.BytesIO()
+        crop.save(buf, format="PNG", optimize=True)
+        slices.append(buf.getvalue())
+    return slices
+
+
+def _map_visual_rect_to_insert_rect(page, vis_rect: fitz.Rect) -> fitz.Rect:
+    """
+    将视觉坐标系 (page.rect: [0..w, 0..h]) 的任意子矩形精确映射到 page.insert_image 所需矩形，
+    实测兼容 0°/90°/180°/270° 旋转、内缩 CropBox 与非零原点 MediaBox。
+    """
+    cb, mb = page.cropbox, page.mediabox
+    unrot_local = (vis_rect * page.derotation_matrix).normalize()
+    mb_r = fitz.Rect(
+        unrot_local.x0 + cb.x0,
+        unrot_local.y0 + cb.y0,
+        unrot_local.x1 + cb.x0,
+        unrot_local.y1 + cb.y0,
+    )
+    pdf_r = fitz.Rect(mb_r.x0, mb.y1 - mb_r.y1, mb_r.x1, mb.y1 - mb_r.y0)
+    return (pdf_r * page.transformation_matrix).normalize()
 
 
 def _compute_single_stamp_dest(canvas_w: int, canvas_h: int, rw: int, rh: int, position: str) -> Tuple[int, int]:
@@ -272,16 +421,50 @@ def run_pdf_watermark(
     stamp_position: str = "center",
     page_num_font_size: Any = 10.5,
     underlay: bool = False,
+    page_range: str = "",
+    cross_seal_edge: str = "right",
+    cross_seal_y_pct: Any = 50,
+    cross_seal_diameter_mm: Any = 42,
+    cross_seal_per_batch: Any = 0,
 ) -> Dict[str, Any]:
-    """为 PDF 添加文字/图片水印及自动页码装订，支持跳过前 N 页（封面/目录）、角标印章定位与底层水印。"""
+    """为 PDF 添加文字/图片水印、骑缝章自动切片及自动页码装订，支持指定页码范围、跳过前 N 页与旋转页精准贴边。"""
     try:
         chosen_mode = str(mode or "text").strip().lower()
-        if chosen_mode not in ("text", "image", "pagenum"):
+        if chosen_mode not in ("text", "image", "pagenum", "cross_seal"):
             return {"status": "error", "msg": f"不支持的水印模式: {mode}"}
 
         chosen_stamp_pos = str(stamp_position or "center").strip().lower()
         if chosen_stamp_pos not in _VALID_STAMP_POSITIONS:
             chosen_stamp_pos = "center"
+
+        seal_edge = str(cross_seal_edge or "right").strip().lower()
+        if seal_edge not in ("right", "left"):
+            seal_edge = "right"
+
+        seal_y_pct, seal_dia_mm, seal_batch_n = 50.0, 42.0, 0
+        if chosen_mode == "cross_seal":
+            try:
+                if isinstance(cross_seal_y_pct, bool) or isinstance(cross_seal_diameter_mm, bool) or isinstance(cross_seal_per_batch, bool):
+                    raise ValueError("布尔值不可作为骑缝章数值参数")
+                seal_y_pct = float(cross_seal_y_pct if cross_seal_y_pct not in (None, "") else 50)
+                seal_dia_mm = float(cross_seal_diameter_mm if cross_seal_diameter_mm not in (None, "") else 42)
+                sb_f = float(cross_seal_per_batch if cross_seal_per_batch not in (None, "") else 0)
+                if not (math.isfinite(seal_y_pct) and math.isfinite(seal_dia_mm) and math.isfinite(sb_f) and sb_f.is_integer()):
+                    raise ValueError("骑缝章参数无效")
+                seal_batch_n = int(sb_f)
+            except (TypeError, ValueError, OverflowError):
+                return {"status": "error", "msg": "骑缝章垂直位置、公章直径或分册页数格式无效"}
+            if not (15.0 <= seal_y_pct <= 85.0):
+                return {"status": "error", "msg": "骑缝章垂直位置必须在 15% ~ 85% 之间"}
+            if not (18.0 <= seal_dia_mm <= 90.0):
+                return {"status": "error", "msg": "骑缝章直径必须在 18 ~ 90 mm 之间"}
+            if seal_batch_n < 0 or seal_batch_n == 1:
+                return {"status": "error", "msg": "骑缝章分册页数需为 0（全本合一）或大于等于 2"}
+
+        # 前置校验 page_range 语法（仅非纯页码模式生效；validate_only 避免分配超大集合）
+        page_range_str = str(page_range or "").strip() if chosen_mode != "pagenum" else ""
+        if page_range_str:
+            _parse_page_range_set(page_range_str, 0, validate_only=True)
 
         do_page_num = bool(add_page_num) or chosen_mode == "pagenum"
 
@@ -301,10 +484,11 @@ def run_pdf_watermark(
         op, fs, ang, s_num, pn_fs = 0.18, 30, 35.0, 1, 10.5
         if chosen_mode != "pagenum":
             try:
-                if isinstance(opacity, bool) or isinstance(angle, bool) or (chosen_mode == "text" and isinstance(font_size, bool)):
+                if isinstance(opacity, bool) or (chosen_mode != "cross_seal" and isinstance(angle, bool)) or (chosen_mode == "text" and isinstance(font_size, bool)):
                     raise ValueError("布尔值不可作为数值参数")
                 op = float(opacity)
-                ang = float(angle)
+                if chosen_mode != "cross_seal":
+                    ang = float(angle)
                 if chosen_mode == "text":
                     fs_f = float(font_size)
                     if not math.isfinite(fs_f):
@@ -316,7 +500,7 @@ def run_pdf_watermark(
                 return {"status": "error", "msg": "透明度必须在 0.03 ~ 1.0 之间"}
             if chosen_mode == "text" and not (8 <= fs <= 140):
                 return {"status": "error", "msg": "水印字号必须在 8 ~ 140 之间"}
-            if not (math.isfinite(ang) and -180.0 <= ang <= 180.0):
+            if chosen_mode != "cross_seal" and not (math.isfinite(ang) and -180.0 <= ang <= 180.0):
                 return {"status": "error", "msg": "旋转角度必须在 -180 ~ 180 度之间"}
 
         if do_page_num:
@@ -341,13 +525,17 @@ def run_pdf_watermark(
         wm_img: Optional[Path] = None
         if chosen_mode == "text" and not wm_text and not add_page_num:
             return {"status": "error", "msg": "请输入水印文字内容"}
-        if chosen_mode == "image":
+        if chosen_mode in ("image", "cross_seal"):
             raw_img = str(image_path or "").strip()
             if not raw_img:
-                return {"status": "error", "msg": "请选择作为水印的图片文件"}
+                return {"status": "error", "msg": "请选择公章/印章图片文件（推荐透明 PNG）"}
             wm_img = Path(raw_img).resolve()
             if not wm_img.is_file():
-                return {"status": "error", "msg": "水印图片文件不存在"}
+                return {"status": "error", "msg": "水印/公章图片文件不存在"}
+
+        prepared_seal_rgba: Optional[Image.Image] = None
+        if chosen_mode == "cross_seal" and wm_img is not None:
+            prepared_seal_rgba = _prepare_cross_seal_rgba(wm_img, op)
 
         pdfs, is_single, output_dir = _collect_target_pdfs(target_path)
         if not pdfs:
@@ -397,6 +585,44 @@ def run_pdf_watermark(
                     watermarked_pages = 0
                     numbered_pages = 0
                     underlay_scan_warned = False
+                    allowed_wm_pages = _parse_page_range_set(page_range_str, total_pages) if page_range_str else None
+
+                    # 骑缝章切片预计算：收集所有参与骑缝的页码下标，支持全本合一或每 K 页一轮分册骑缝
+                    cross_seal_map: Dict[int, Tuple[bytes, int]] = {}
+                    if chosen_mode == "cross_seal" and prepared_seal_rgba is not None:
+                        eligible = [
+                            pi for pi in range(total_pages)
+                            if (allowed_wm_pages is None or pi in allowed_wm_pages)
+                            and not (pi < actual_skip and skip_watermark_on_skipped)
+                        ]
+                        if len(eligible) < 2:
+                            raise ValueError(f"骑缝章至少需要 2 页参与盖章（当前有效页数仅 {len(eligible)} 页）")
+                        batch_sz = seal_batch_n if (seal_batch_n >= 2 and seal_batch_n < len(eligible)) else len(eligible)
+                        slice_cache_by_n: Dict[int, List[bytes]] = {}
+                        for b_start in range(0, len(eligible), batch_sz):
+                            group = eligible[b_start:b_start + batch_sz]
+                            # 尾批若恰好只剩 1 页，并入前一批避免孤立 1 页整章，但仅当总页数 >= 2 且前批存在时
+                            if len(group) == 1 and b_start > 0:
+                                prev_start = b_start - batch_sz
+                                merged_group = eligible[prev_start:b_start + 1]
+                                gn = len(merged_group)
+                                sl = slice_cache_by_n.get(gn)
+                                if sl is None:
+                                    sl = _build_cross_seal_slices(prepared_seal_rgba, gn)
+                                    slice_cache_by_n[gn] = sl
+                                for k_i, pi in enumerate(merged_group):
+                                    # 右缘展开：第 1 页在左、末页在右 -> 正序切片；左缘展开：末页在左、第 1 页在右 -> 逆序切片才能拼合完整公章
+                                    sl_idx = (gn - 1 - k_i) if seal_edge == "left" else k_i
+                                    cross_seal_map[pi] = (sl[sl_idx], gn)
+                                continue
+                            gn = len(group)
+                            sl = slice_cache_by_n.get(gn)
+                            if sl is None:
+                                sl = _build_cross_seal_slices(prepared_seal_rgba, gn)
+                                slice_cache_by_n[gn] = sl
+                            for k_i, pi in enumerate(group):
+                                sl_idx = (gn - 1 - k_i) if seal_edge == "left" else k_i
+                                cross_seal_map[pi] = (sl[sl_idx], gn)
 
                     for p_idx in range(total_pages):
                         if bridge.is_cancelled():
@@ -407,7 +633,7 @@ def run_pdf_watermark(
                             }
                         page = doc[p_idx]
                         is_skipped_page = p_idx < actual_skip
-                        if is_skipped_page and skip_watermark_on_skipped:
+                        if is_skipped_page and skip_watermark_on_skipped and not do_page_num:
                             continue
 
                         try:
@@ -421,12 +647,16 @@ def run_pdf_watermark(
                         pdf_cb = fitz.Rect(cb.x0, mb.y1 - cb.y1, cb.x1, mb.y1 - cb.y0)
                         draw_rect = (pdf_cb * page.transformation_matrix).normalize()
                         size_key = (int(round(rect.width)), int(round(rect.height)))
+                        in_wm_scope = (allowed_wm_pages is None or p_idx in allowed_wm_pages) and not (
+                            is_skipped_page and skip_watermark_on_skipped
+                        )
 
-                        if not (is_skipped_page and skip_watermark_on_skipped):
+                        if in_wm_scope:
                             # 必须在 insert_image 之前检测原页是否含全页扫描底图，避免把刚插入的水印图误判为扫描件
                             page_has_full_scan = False
                             if underlay and not underlay_scan_warned and (
-                                (chosen_mode == "text" and wm_text) or (chosen_mode == "image" and wm_img is not None)
+                                (chosen_mode == "text" and wm_text)
+                                or (chosen_mode == "image" and wm_img is not None)
                             ):
                                 try:
                                     page_area = max(float(rect.width) * float(rect.height), 1.0)
@@ -439,7 +669,25 @@ def run_pdf_watermark(
                                     pass
 
                             applied_wm = False
-                            if chosen_mode == "text" and wm_text:
+                            if chosen_mode == "cross_seal" and p_idx in cross_seal_map and prepared_seal_rgba is not None:
+                                slice_png, group_n = cross_seal_map[p_idx]
+                                seal_h_pt = min(rect.height * 0.65, seal_dia_mm * 72.0 / 25.4)
+                                aspect = prepared_seal_rgba.width / float(max(1, prepared_seal_rgba.height))
+                                seal_total_w_pt = seal_h_pt * aspect
+                                slice_w_pt = max(1.5, seal_total_w_pt / float(max(2, group_n)))
+                                cy = rect.y0 + rect.height * (seal_y_pct / 100.0)
+                                vy0 = max(rect.y0, min(rect.y1 - seal_h_pt, cy - seal_h_pt / 2.0))
+                                vy1 = vy0 + seal_h_pt
+                                if seal_edge == "left":
+                                    vis_r = fitz.Rect(rect.x0, vy0, min(rect.x1, rect.x0 + slice_w_pt), vy1)
+                                else:
+                                    vis_r = fitz.Rect(max(rect.x0, rect.x1 - slice_w_pt), vy0, rect.x1, vy1)
+                                ins_r = _map_visual_rect_to_insert_rect(page, vis_r)
+                                page.insert_image(
+                                    ins_r, stream=slice_png, overlay=True, keep_proportion=False, rotate=page_rot
+                                )
+                                applied_wm = True
+                            elif chosen_mode == "text" and wm_text:
                                 png_bytes = wm_cache.get(size_key)
                                 if png_bytes is None:
                                     if chosen_stamp_pos == "center":
@@ -490,6 +738,8 @@ def run_pdf_watermark(
                             numbered_pages += 1
 
                     if watermarked_pages == 0 and numbered_pages == 0:
+                        if allowed_wm_pages is not None and not allowed_wm_pages:
+                            raise ValueError(f"指定的页码范围「{page_range_str}」超出文档总页数（{total_pages} 页）")
                         raise ValueError(
                             f"跳过前 {effective_skip} 页已覆盖全部 {total_pages} 页，未产生任何水印或页码变更"
                         )

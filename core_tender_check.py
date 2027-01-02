@@ -18,6 +18,7 @@ QuanMoDoc 标书防废标体检与脱敏清理引擎（纯本地离线）
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 import io
 import math
 import re
@@ -151,6 +152,430 @@ _COMMENT_ANCHOR_TAGS = (
 )
 
 
+_CN_RMB_DIGITS: Dict[str, int] = {
+    "零": 0, "〇": 0,
+    "壹": 1, "贰": 2, "貳": 2, "叁": 3, "參": 3, "肆": 4,
+    "伍": 5, "陆": 6, "陸": 6, "柒": 7, "捌": 8, "玖": 9,
+}
+_CN_RMB_SMALL_UNITS: Dict[str, int] = {"拾": 10, "佰": 100, "仟": 1000}
+_CN_RMB_BIG_UNITS: Dict[str, int] = {"万": 10000, "萬": 10000, "亿": 100000000, "億": 100000000}
+
+_CN_RMB_CHAR_CLS = r"零〇壹贰貳叁參肆伍陆陸柒捌玖拾佰仟万萬亿億"
+_CN_RMB_WRAP_RE = re.compile(
+    rf"(?<=[{_CN_RMB_CHAR_CLS}元圆圓角分])[ \t]*[\r\n]+[ \t]*(?=[{_CN_RMB_CHAR_CLS}元圆圓角分整正])"
+)
+
+# 匹配正式中文大写金额（排除简体小写数词前导，支持 零伍角/零角伍分/伍角零分 及独立 角/分，避免匹配末尾孤零或“壹号楼/三亿元”）
+_CN_RMB_RE = re.compile(
+    r"(?<![一二三四五六七八九十百千两零〇壹贰貳叁參肆伍陆陸柒捌玖拾佰仟万萬亿億])"
+    r"("
+    r"[零〇壹贰貳叁參肆伍陆陸柒捌玖拾佰仟万萬亿億]{1,24}[元圆圓]"
+    r"(?:(?:[零〇]?[壹贰貳叁參肆伍陆陸柒捌玖]|[零〇])角(?:[零〇]?[壹贰貳叁參肆伍陆陸柒捌玖]分|[零〇]分)?"
+    r"|[零〇]?[壹贰貳叁參肆伍陆陸柒捌玖]分)?[整正]?"
+    r"|[零〇壹贰貳叁參肆伍陆陸柒捌玖]角(?:[零〇]?[壹贰貳叁參肆伍陆陸柒捌玖]分|[零〇]分)?[整正]?"
+    r"|[壹贰貳叁參肆伍陆陸柒捌玖]分[整正]?"
+    r")"
+)
+
+# 匹配大写金额附近的小写阿拉伯金额（严谨边界：防千分位/小数回溯截断、防单价 ¥100.00元/套 与 12.50万元/年、防负数与跨词误抓年份）
+_ARABIC_AMT_RE = re.compile(
+    r"(?:(?:[¥￥]|RMB|人民币|小写)[:：\s¥￥(（]{0,4}((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+))(?:\.(\d{1,4}))?(?!\d|[.,]\d)(?!\s*(?:万元|万|元)\s*/)\s*(?:(万元|万(?!元)|元)(?!\s*/))?(?![年月日%折倍项包套台个次人/]))"
+    r"|(?:(?<![0-9A-Za-z._\-,，-])((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+))(?:\.(\d{1,4}))?(?!\d|[.,]\d)\s*(万元|元)(?!\s*/))",
+    re.IGNORECASE,
+)
+
+# 标书核心参数抽取正则（带明确业务标签；支持 | 表格列分隔、千分位含小数、排除单价 100万元/年 与公历年份）
+_PARAM_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
+    (
+        "投标总价",
+        re.compile(
+            r"(?:投标总报价|投标总价|总报价|投标报价合计|报价总计|合同总价)"
+            r"(?:[^0-9\n]{0,20}?)"
+            r"(?:[¥￥]|RMB)?\s*((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.\d{1,4})?)(?!\d|[.,]\d)\s*(万元|万(?!元)|元)(?!\s*/)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "工期/交货期",
+        re.compile(
+            r"(?:总工期|计划工期|施工工期|供货期|交货期|交付期|工期)"
+            r"(?:\s*[：:为是|]\s*|\s+)"
+            r"(?:不超过|不高于|≤|<=)?\s*(\d+(?:\.\d+)?)\s*(个?日历天|个?工作日|天|日|个月|月|年(?!\s*\d{1,2}月))"
+        ),
+    ),
+    (
+        "质保期/维保期",
+        re.compile(
+            r"(?:免费质保期|质量保证期|免费维保期|质保期|维保期|保修期)"
+            r"(?:\s*[：:为是|]\s*|\s+)"
+            r"(?:不少于|不低于|≥|>=)?\s*(\d+(?:\.\d+)?)\s*(年(?!\s*\d{1,2}月)|个月|月|天|日)"
+        ),
+    ),
+    (
+        "投标有效期",
+        re.compile(
+            r"(?:投标有效期)"
+            r"(?:\s*[：:为是|]\s*|\s+)"
+            r"(?:不少于|不低于|≥|>=)?\s*(\d+)\s*(个?日历天|个?工作日|天|日|个月|月)"
+        ),
+    ),
+)
+
+
+def _fmt_dec(d: Decimal) -> str:
+    """将 Decimal 格式化为不带科学计数法与冗余尾零的标准十进制字符串。"""
+    s = format(d, "f")
+    return s.rstrip("0").rstrip(".") if "." in s else s
+
+
+def _parse_chinese_rmb(raw_text: str) -> Optional[Decimal]:
+    """将中文财务大写金额精准解析为 Decimal（单位：元，精确到分），非法语法返回 None。"""
+    s = re.sub(r"\s+", "", str(raw_text or ""))
+    if s.startswith("人民币"):
+        s = s[3:]
+    if not s:
+        return None
+    while s.endswith(("整", "正")):
+        s = s[:-1]
+    if not s:
+        return None
+
+    m_split = re.split(r"[元圆圓]", s, maxsplit=1)
+    if len(m_split) == 2:
+        int_part, frac_part = m_split[0], m_split[1]
+        if not int_part:
+            return None
+    else:
+        if "角" in s or "分" in s:
+            int_part, frac_part = "", s
+        else:
+            return None
+
+    small_ranks = {"仟": 3, "佰": 2, "拾": 1}
+    total = Decimal("0")
+    if int_part:
+        section = Decimal("0")
+        num: Optional[int] = None
+        seen_any = False
+        seen_zero = False
+        seen_yi = False
+        seen_wan = False
+        prev_small_rank = 4
+        for ch in int_part:
+            if ch in _CN_RMB_DIGITS:
+                d = _CN_RMB_DIGITS[ch]
+                if d == 0:
+                    if num is not None:
+                        # 如“壹零伍元”“壹零万元”缺少位权，判非法
+                        return None
+                    seen_zero = True
+                    seen_any = True
+                else:
+                    if num is not None:
+                        return None
+                    num = d
+                    seen_zero = False
+                    seen_any = True
+            elif ch in _CN_RMB_SMALL_UNITS:
+                unit = Decimal(_CN_RMB_SMALL_UNITS[ch])
+                rank = small_ranks[ch]
+                if rank >= prev_small_rank:
+                    # 同一节内位权必须严格递减（拒绝 贰拾叁仟、壹佰贰佰）
+                    return None
+                if num is None:
+                    # 仅允许整个金额最开头省略“壹”的“拾”（如 拾万元整，拒绝 零拾元）
+                    if ch == "拾" and not seen_any:
+                        num = 1
+                    else:
+                        return None
+                section += Decimal(num) * unit
+                num = None
+                seen_zero = False
+                prev_small_rank = rank
+                seen_any = True
+            elif ch in _CN_RMB_BIG_UNITS:
+                big = Decimal(_CN_RMB_BIG_UNITS[ch])
+                if num is not None:
+                    section += Decimal(num)
+                    num = None
+                if big == Decimal("100000000"):
+                    if seen_yi or (section == 0 and total == 0):
+                        return None
+                    total = (total + section) * big
+                    section = Decimal("0")
+                    seen_yi = True
+                    seen_wan = False
+                    prev_small_rank = 4
+                else:
+                    if seen_wan or section == 0:
+                        return None
+                    total += section * big
+                    section = Decimal("0")
+                    seen_wan = True
+                    prev_small_rank = 4
+                seen_zero = False
+                seen_any = True
+            else:
+                return None
+        if not seen_any:
+            return None
+        if seen_zero and int_part not in ("零", "〇"):
+            return None
+        if num is not None:
+            section += Decimal(num)
+        total += section
+
+    if frac_part:
+        jiao_seen = False
+        fen_seen = False
+        pending: Optional[int] = None
+        zero_lead = False
+        for ch in frac_part:
+            if ch in _CN_RMB_DIGITS:
+                d = _CN_RMB_DIGITS[ch]
+                if d == 0:
+                    if pending is not None or zero_lead:
+                        return None
+                    zero_lead = True
+                else:
+                    if pending is not None:
+                        return None
+                    pending = d
+                    zero_lead = False
+            elif ch == "角":
+                if jiao_seen or fen_seen:
+                    return None
+                if pending is not None:
+                    total += Decimal(pending) * Decimal("0.1")
+                    pending = None
+                elif zero_lead:
+                    zero_lead = False
+                else:
+                    return None
+                jiao_seen = True
+            elif ch == "分":
+                if fen_seen:
+                    return None
+                if pending is not None:
+                    total += Decimal(pending) * Decimal("0.01")
+                    pending = None
+                elif zero_lead:
+                    zero_lead = False
+                else:
+                    return None
+                fen_seen = True
+            else:
+                return None
+        if pending is not None or zero_lead:
+            return None
+
+    return total.quantize(Decimal("0.01"))
+
+
+def _extract_arabic_amounts_in_window(window_text: str) -> List[Tuple[Decimal, str, int]]:
+    """从局部文本窗口提取阿拉伯数字金额列表，返回 [(元值 Decimal, 原始串, 匹配位置), ...]。"""
+    out: List[Tuple[Decimal, str, int]] = []
+    for m in _ARABIC_AMT_RE.finditer(window_text):
+        if m.group(1) is not None:
+            int_s, dec_s, unit_s = m.group(1), m.group(2), m.group(3) or "元"
+        else:
+            int_s, dec_s, unit_s = m.group(4), m.group(5), m.group(6) or "元"
+        raw_num = int_s.replace(",", "") + (f".{dec_s}" if dec_s else "")
+        try:
+            val = Decimal(raw_num)
+        except InvalidOperation:
+            continue
+        if unit_s in ("万元", "万"):
+            val = val * Decimal("10000")
+        val = val.quantize(Decimal("0.01"))
+        out.append((val, m.group(0).strip(), m.start()))
+    return out
+
+
+def _normalize_param_value(category: str, num_str: str, unit_raw: str) -> Optional[Tuple[str, str]]:
+    """将提取到的关键参数归一化为 (规范键, 展示值)，确保等价表述（如 1年 vs 12个月、90天 vs 90日历天）不误报。"""
+    clean_num = num_str.replace(",", "")
+    try:
+        dec = Decimal(clean_num)
+    except InvalidOperation:
+        return None
+    if dec <= 0:
+        return None
+
+    unit = unit_raw.strip()
+    if category == "投标总价":
+        yuan = dec * Decimal("10000") if unit in ("万元", "万") else dec
+        if yuan < Decimal("100"):
+            return None
+        yuan_q = yuan.quantize(Decimal("0.01"))
+        return f"{yuan_q:.2f}元", f"{yuan_q:,.2f} 元"
+
+    if category == "质保期/维保期":
+        if unit == "年":
+            if dec >= Decimal("100"):
+                return None
+            months_s = _fmt_dec(dec * Decimal("12"))
+            return f"{months_s}个月", f"{_fmt_dec(dec)}年（{months_s}个月）"
+        if unit in ("个月", "月"):
+            m_s = _fmt_dec(dec)
+            return f"{m_s}个月", f"{m_s}个月"
+        d_s = _fmt_dec(dec)
+        return f"{d_s}天", f"{d_s}天"
+
+    # 工期 / 投标有效期
+    if unit.endswith("工作日"):
+        d_s = _fmt_dec(dec)
+        return f"{d_s}工作日", f"{d_s}个工作日"
+    if unit in ("日历天", "个日历天", "天", "日"):
+        d_s = _fmt_dec(dec)
+        return f"{d_s}日历天", f"{d_s}日历天"
+    if unit in ("个月", "月"):
+        m_s = _fmt_dec(dec)
+        return f"{m_s}个月", f"{m_s}个月"
+    if unit == "年":
+        if dec >= Decimal("100"):
+            return None
+        months_s = _fmt_dec(dec * Decimal("12"))
+        return f"{months_s}个月", f"{_fmt_dec(dec)}年（{months_s}个月）"
+    return f"{_fmt_dec(dec)}{unit}", f"{_fmt_dec(dec)}{unit}"
+
+
+def _run_amount_and_param_checks(
+    file_name: str,
+    content_blocks: Sequence[Tuple[str, str]],
+    check_amounts: bool,
+    check_params: bool,
+    add_issue_fn,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    执行：
+    1) 中文大写金额与相邻小写金额的精确换算核验（严格按 0.01 元精度比对，不符即报高危）；
+    2) 标书核心参数（投标总价 / 工期 / 质保期 / 投标有效期）全文前后一致性核查。
+    """
+    amount_pairs: List[Dict[str, Any]] = []
+    param_records: List[Dict[str, Any]] = []
+
+    if check_amounts:
+        for b_idx, (loc, raw_txt) in enumerate(content_blocks):
+            if b_idx % 200 == 0 and bridge.is_cancelled():
+                raise InterruptedError("体检任务已由用户中止")
+            if not any(ch in raw_txt for ch in ("元", "圆", "圓", "角", "分")):
+                continue
+            # 折叠跨行折断的大写中文金额，防止 PDF 断行后半截误判为差额
+            txt = _CN_RMB_WRAP_RE.sub("", raw_txt)
+            for m in _CN_RMB_RE.finditer(txt):
+                cn_raw = m.group(1)
+                cn_val = _parse_chinese_rmb(cn_raw)
+                if cn_val is None:
+                    continue
+                # 排除仅出现“零元”且周围无财务语境的词
+                if cn_val == Decimal("0") and not any(k in txt[max(0, m.start() - 12): m.end() + 12] for k in ("人民币", "大写", "小写", "¥", "￥")):
+                    continue
+
+                # 优先在同行内查找相邻小写金额，再回退前后 80 字符邻近窗口（用 \n 隔断已匹配大写串防止“人民币”跨空抓年份）
+                line_start = txt.rfind("\n", 0, m.start()) + 1
+                line_end = txt.find("\n", m.end())
+                if line_end == -1:
+                    line_end = len(txt)
+                same_line_masked = txt[line_start:m.start()] + "\n" + txt[m.end():line_end]
+                cands = _extract_arabic_amounts_in_window(same_line_masked)
+                used_offset = m.start() - line_start
+                if not cands:
+                    w_start = max(0, m.start() - 80)
+                    w_end = min(len(txt), m.end() + 80)
+                    win_masked = txt[w_start:m.start()] + "\n" + txt[m.end():w_end]
+                    cands = _extract_arabic_amounts_in_window(win_masked)
+                    used_offset = m.start() - w_start
+
+                if not cands:
+                    continue
+
+                exact = [c for c in cands if abs(c[0] - cn_val) == Decimal("0.00")]
+                if exact:
+                    matched_val, matched_raw, _ = exact[0]
+                    amount_pairs.append({
+                        "file": file_name,
+                        "category": "大小写金额核验",
+                        "norm_value": f"{cn_val:,.2f} 元",
+                        "raw_text": f"大写：{cn_raw} ｜ 小写：{matched_raw}",
+                        "status": "一致",
+                        "location": loc,
+                        "snippet": _make_snippet(txt, m.start(), m.end()),
+                    })
+                else:
+                    # 选取距离大写金额最近的候选小写金额报高危不一致
+                    nearest_val, nearest_raw, _ = min(cands, key=lambda c: abs(c[2] - used_offset))
+                    diff = abs(cn_val - nearest_val)
+                    amount_pairs.append({
+                        "file": file_name,
+                        "category": "大小写金额核验",
+                        "norm_value": f"大写 {cn_val:,.2f} 元 ≠ 小写 {nearest_val:,.2f} 元",
+                        "raw_text": f"大写：{cn_raw} ｜ 小写：{nearest_raw}",
+                        "status": "不一致(高危)",
+                        "location": loc,
+                        "snippet": _make_snippet(txt, m.start(), m.end()),
+                    })
+                    add_issue_fn(
+                        "高危",
+                        "大小写金额不一致",
+                        loc,
+                        f"大写「{cn_raw}」(= {cn_val:,.2f} 元) 与相邻小写「{nearest_raw}」(= {nearest_val:,.2f} 元) 不符，差额 {diff:,.2f} 元",
+                        "请立即核对开标一览表/报价表大小写金额，严防因大小写不符导致唱标纠偏或废标",
+                    )
+
+    if check_params:
+        grouped: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+        for b_idx, (loc, txt) in enumerate(content_blocks):
+            if b_idx % 200 == 0 and bridge.is_cancelled():
+                raise InterruptedError("体检任务已由用户中止")
+            # 去除块内折行空白方便跨行标签+数值匹配
+            compact = re.sub(r"[ \t]*[\r\n]+[ \t]*", " ", txt)
+            for cat, pat in _PARAM_PATTERNS:
+                for m in pat.finditer(compact):
+                    norm = _normalize_param_value(cat, m.group(1), m.group(2))
+                    if norm is None:
+                        continue
+                    norm_key, disp_val = norm
+                    rec = {
+                        "file": file_name,
+                        "category": cat,
+                        "norm_key": norm_key,
+                        "norm_value": disp_val,
+                        "raw_text": m.group(0).strip(),
+                        "location": loc,
+                        "snippet": _make_snippet(compact, m.start(), m.end()),
+                        "status": "一致",
+                    }
+                    grouped.setdefault(cat, {}).setdefault(norm_key, []).append(rec)
+
+        for cat, val_map in grouped.items():
+            is_conflict = len(val_map) >= 2
+            if is_conflict:
+                summary_vals = " vs ".join(
+                    f"{recs[0]['norm_value']}({recs[0]['location']}" + (f" 等{len(recs)}处)" if len(recs) > 1 else ")")
+                    for recs in val_map.values()
+                )
+                sev = "高危" if cat in ("工期/交货期", "质保期/维保期", "投标有效期") else "预警"
+                hint = (
+                    "核对开标一览表与正文各章节承诺是否一致，防止前后冲突导致废标"
+                    if cat != "投标总价"
+                    else "全文检测到多个不同总价表述（若包含最高限价/分包报价请人工复核确认无旧版残留）"
+                )
+                add_issue_fn(
+                    sev,
+                    "关键参数前后不一致",
+                    f"{cat} ({len(val_map)} 种取值)",
+                    f"全文检测到「{cat}」存在多处不同数值：{summary_vals}",
+                    hint,
+                )
+            for recs in val_map.values():
+                for rec in recs:
+                    rec["status"] = "存在冲突" if is_conflict else "一致"
+                    param_records.append(rec)
+
+    return amount_pairs, param_records
+
+
 def _natural_key(name: str):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
 
@@ -251,9 +676,11 @@ def _open_docx_safe(path: Path):
 
 
 def _extract_para_text_from_el(p_el) -> str:
-    """提取段落中除 w:del / w:moveFrom / w:instrText 外的文本。"""
+    """提取段落中除 w:del / w:moveFrom / w:instrText 外的文本（保留制表符与软回车为空白分隔）。"""
     parts: List[str] = []
     t_tag = qn("w:t")
+    tab_tag = qn("w:tab")
+    br_tags = {qn("w:br"), qn("w:cr")}
     del_tags = {qn("w:del"), qn("w:moveFrom")}
     instr_tag = qn("w:instrText")
 
@@ -265,9 +692,14 @@ def _extract_para_text_from_el(p_el) -> str:
             if tag == qn("w:r"):
                 if ch.find(instr_tag) is not None:
                     continue
-                for t in ch.findall(t_tag):
-                    if t.text:
-                        parts.append(t.text)
+                for sub in list(ch):
+                    st = sub.tag
+                    if st == t_tag and sub.text:
+                        parts.append(sub.text)
+                    elif st == tab_tag:
+                        parts.append(" ")
+                    elif st in br_tags:
+                        parts.append("\n")
             elif tag == qn("w:txbxContent"):
                 # 文本框文本单独收集，避免与宿主段重复拼接
                 continue
@@ -506,9 +938,9 @@ def _inspect_docx_zip_extras(path: Path) -> Dict[str, Any]:
     return info
 
 
-def _check_docx_file(path: Path, cfg: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+def _check_docx_file(path: Path, cfg: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     issues: List[Dict[str, Any]] = []
-    stats = {"blocks_scanned": 0, "images_checked": 0}
+    stats: Dict[str, Any] = {"blocks_scanned": 0, "images_checked": 0, "amount_pairs": [], "param_records": []}
     doc = _open_docx_safe(path)
     zip_extras = _inspect_docx_zip_extras(path)
 
@@ -740,12 +1172,52 @@ def _check_docx_file(path: Path, cfg: Dict[str, Any]) -> Tuple[List[Dict[str, An
                 except Exception:
                     continue
 
+    # 7) 金额大小写核验 & 标书关键参数前后一致性核查（合并同表同行单元格支持“工期 | 90日历天”“大写 | 小写”双列开标表）
+    if cfg.get("check_amount_consistency") or cfg.get("check_param_consistency"):
+        merged_blocks: List[Tuple[str, str]] = []
+        row_key_re = re.compile(r"^(.*)\s+R(\d+)C\d+$")
+        cur_row_key: Optional[Tuple[str, str]] = None
+        cur_row_cells: List[str] = []
+
+        def _flush_row():
+            nonlocal cur_row_key, cur_row_cells
+            if cur_row_key is not None and cur_row_cells:
+                merged_blocks.append((f"{cur_row_key[0]} 第{cur_row_key[1]}行", " | ".join(cur_row_cells)))
+            cur_row_key = None
+            cur_row_cells = []
+
+        for loc, txt in content_blocks:
+            m_rc = row_key_re.match(loc)
+            if m_rc:
+                rk = (m_rc.group(1), m_rc.group(2))
+                if rk == cur_row_key:
+                    cur_row_cells.append(txt)
+                else:
+                    _flush_row()
+                    cur_row_key = rk
+                    cur_row_cells = [txt]
+            else:
+                _flush_row()
+                merged_blocks.append((loc, txt))
+        _flush_row()
+
+        amt_pairs, param_recs = _run_amount_and_param_checks(
+            path.name,
+            merged_blocks,
+            bool(cfg.get("check_amount_consistency")),
+            bool(cfg.get("check_param_consistency")),
+            _add,
+        )
+        stats["amount_pairs"] = amt_pairs
+        stats["param_records"] = param_recs
+
     return issues, stats
 
 
-def _check_pdf_file(path: Path, cfg: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+def _check_pdf_file(path: Path, cfg: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     issues: List[Dict[str, Any]] = []
-    stats = {"blocks_scanned": 0, "images_checked": 0}
+    stats: Dict[str, Any] = {"blocks_scanned": 0, "images_checked": 0, "amount_pairs": [], "param_records": []}
+    pdf_text_blocks: List[Tuple[str, str]] = []
 
     def _add(severity: str, category: str, location: str, detail: str, suggestion: str) -> None:
         issues.append(
@@ -828,6 +1300,7 @@ def _check_pdf_file(path: Path, cfg: Dict[str, Any]) -> Tuple[List[Dict[str, Any
             total_text_chars += len(stripped)
 
             if stripped:
+                pdf_text_blocks.append((loc, txt))
                 # 兼容 PDF 折行换行导致的项目名/单位名断行（仅拼接换行符，不合并同行内正常词间空格）
                 tight_txt = re.sub(r"[ \t]*[\r\n]+[ \t]*", "", txt)
                 space_txt = re.sub(r"[ \t]*[\r\n]+[ \t]*", " ", txt)
@@ -998,6 +1471,18 @@ def _check_pdf_file(path: Path, cfg: Dict[str, Any]) -> Tuple[List[Dict[str, Any
                 "请复核文档图片压缩清晰度",
             )
 
+        # 7) 金额大小写核验 & 关键参数前后一致性核查
+        if pdf_text_blocks and (cfg.get("check_amount_consistency") or cfg.get("check_param_consistency")):
+            amt_pairs, param_recs = _run_amount_and_param_checks(
+                path.name,
+                pdf_text_blocks,
+                bool(cfg.get("check_amount_consistency")),
+                bool(cfg.get("check_param_consistency")),
+                _add,
+            )
+            stats["amount_pairs"] = amt_pairs
+            stats["param_records"] = param_recs
+
     return issues, stats
 
 
@@ -1005,6 +1490,8 @@ def _export_tender_report_xlsx(
     dst_path: Path,
     issues: List[Dict[str, Any]],
     file_summaries: List[Dict[str, Any]],
+    amount_pairs: Optional[List[Dict[str, Any]]] = None,
+    param_records: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     if not OPENPYXL_AVAILABLE:
         raise ValueError("缺少 openpyxl 依赖，无法导出 Excel 体检报告")
@@ -1104,6 +1591,50 @@ def _export_tender_report_xlsx(
         for col_letter, width in (("A", 8), ("B", 28), ("C", 12), ("D", 18), ("E", 18), ("F", 56), ("G", 40)):
             ws_det.column_dimensions[col_letter].width = width
 
+        # 关键参数与大小写金额核对清单（有数据时自动生成第 3 个工作表）
+        combined_checks = list(amount_pairs or []) + list(param_records or [])
+        if combined_checks:
+            ws_param = wb.create_sheet(title="关键参数核对")
+            p_headers = ["序号", "文件名", "核对类别", "标准化取值", "状态", "定位", "原始表述 / 上下文"]
+            ws_param.append(p_headers)
+            for col_idx in range(1, len(p_headers) + 1):
+                c = ws_param.cell(row=1, column=col_idx)
+                c.fill = hdr_fill
+                c.font = hdr_font
+                c.alignment = center_mid
+
+            for idx, rec in enumerate(combined_checks, 1):
+                st = _clean_excel_text(rec.get("status", "一致"))
+                raw_info = _clean_excel_text(rec.get("raw_text", ""))
+                snip = _clean_excel_text(rec.get("snippet", ""))
+                ctx = f"{raw_info}\n{snip}".strip() if (raw_info and snip and raw_info != snip) else (raw_info or snip)
+                ws_param.append([
+                    idx,
+                    _clean_excel_text(rec.get("file", "")),
+                    _clean_excel_text(rec.get("category", "")),
+                    _clean_excel_text(rec.get("norm_value", "")),
+                    st,
+                    _clean_excel_text(rec.get("location", "")),
+                    ctx,
+                ])
+                r = ws_param.max_row
+                for c_idx in range(1, 8):
+                    cell = ws_param.cell(row=r, column=c_idx)
+                    _mark_safe_excel_text_cell(cell)
+                    cell.font = body_font
+                    cell.alignment = center_mid if c_idx in (1, 5) else wrap_top
+                st_cell = ws_param.cell(row=r, column=5)
+                if "不一致" in st or "冲突" in st:
+                    st_cell.fill = sev_fills["高危"]
+                    st_cell.font = sev_fonts["高危"]
+                else:
+                    st_cell.fill = sev_fills["通过"]
+                    st_cell.font = sev_fonts["通过"]
+
+            ws_param.freeze_panes = "A2"
+            for col_letter, width in (("A", 8), ("B", 26), ("C", 18), ("D", 28), ("E", 14), ("F", 18), ("G", 52)):
+                ws_param.column_dimensions[col_letter].width = width
+
         wb.save(str(dst_path))
     finally:
         wb.close()
@@ -1134,6 +1665,8 @@ def _normalize_check_config(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "check_metadata": _parse_bool(raw.get("check_metadata"), True),
         "check_low_res_images": _parse_bool(raw.get("check_low_res_images"), True),
         "check_blank_pages": _parse_bool(raw.get("check_blank_pages"), True),
+        "check_amount_consistency": _parse_bool(raw.get("check_amount_consistency"), True),
+        "check_param_consistency": _parse_bool(raw.get("check_param_consistency"), True),
         "min_dpi": min_dpi,
         "export_report": _parse_bool(raw.get("export_report"), True),
     }
@@ -1177,6 +1710,8 @@ def run_tender_check(target_path: str, config: Optional[Dict[str, Any]] = None) 
         or cfg["check_metadata"]
         or cfg["check_low_res_images"]
         or cfg["check_blank_pages"]
+        or cfg["check_amount_consistency"]
+        or cfg["check_param_consistency"]
     )
     if not any_check:
         return {"status": "error", "msg": "请至少勾选 1 项检查内容，或填写黑名单/必需信息词条"}
@@ -1194,6 +1729,8 @@ def run_tender_check(target_path: str, config: Optional[Dict[str, Any]] = None) 
 
     bridge.update_terminal(f"▶ 启动标书防废标体检（共 {len(targets)} 份文档）")
     all_issues: List[Dict[str, Any]] = []
+    all_amount_pairs: List[Dict[str, Any]] = []
+    all_param_records: List[Dict[str, Any]] = []
     file_summaries: List[Dict[str, Any]] = []
     failed_files: List[str] = []
 
@@ -1205,6 +1742,7 @@ def run_tender_check(target_path: str, config: Optional[Dict[str, Any]] = None) 
             bridge.update_terminal(f"[*] 正在扫描 ({idx}/{len(targets)}): {item.name}")
 
             ext = item.suffix.lower()
+            doc_stats: Dict[str, Any] = {}
             if ext == ".doc":
                 doc_issues = [{
                     "file": item.name,
@@ -1217,9 +1755,9 @@ def run_tender_check(target_path: str, config: Optional[Dict[str, Any]] = None) 
             else:
                 try:
                     if ext == ".docx":
-                        doc_issues, _ = _check_docx_file(item, cfg)
+                        doc_issues, doc_stats = _check_docx_file(item, cfg)
                     else:
-                        doc_issues, _ = _check_pdf_file(item, cfg)
+                        doc_issues, doc_stats = _check_pdf_file(item, cfg)
                 except InterruptedError:
                     return {"status": "cancelled", "msg": f"体检已中止（已完成 {idx - 1}/{len(targets)} 份）"}
                 except Exception as exc:
@@ -1229,6 +1767,8 @@ def run_tender_check(target_path: str, config: Optional[Dict[str, Any]] = None) 
                         return {"status": "error", "msg": str(exc)}
                     continue
 
+            all_amount_pairs.extend(doc_stats.get("amount_pairs") or [])
+            all_param_records.extend(doc_stats.get("param_records") or [])
             h_cnt = sum(1 for x in doc_issues if x["severity"] == "高危")
             m_cnt = sum(1 for x in doc_issues if x["severity"] == "预警")
             l_cnt = sum(1 for x in doc_issues if x["severity"] == "提示")
@@ -1257,7 +1797,13 @@ def run_tender_check(target_path: str, config: Optional[Dict[str, Any]] = None) 
         try:
             with tempfile.TemporaryDirectory(prefix=".tchk_", dir=str(base_dir), ignore_cleanup_errors=True) as td:
                 tmp_xlsx = Path(td) / "report.xlsx"
-                _export_tender_report_xlsx(tmp_xlsx, all_issues, file_summaries)
+                _export_tender_report_xlsx(
+                    tmp_xlsx,
+                    all_issues,
+                    file_summaries,
+                    amount_pairs=all_amount_pairs,
+                    param_records=all_param_records,
+                )
                 published = publish_output(tmp_xlsx, base_dir / rep_name)
                 report_path_str = str(published)
                 bridge.update_terminal(f"[√] 已导出 Excel 体检报告：{published.name}")
@@ -1284,6 +1830,8 @@ def run_tender_check(target_path: str, config: Optional[Dict[str, Any]] = None) 
             "truncated": len(all_issues) > 200,
             "issues": all_issues[:200],
             "file_summaries": file_summaries,
+            "amount_pairs": all_amount_pairs[:100],
+            "param_records": all_param_records[:150],
         },
     }
 

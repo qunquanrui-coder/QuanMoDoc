@@ -903,13 +903,13 @@ class V270PerfAndAuditRegressionTests(unittest.TestCase):
         self.assertLess(elapsed, 0.5, f"Duplicate COM task blocked for {elapsed:.2f}s instead of immediate reject")
 
         # 版本号与前端契约校验
-        self.assertEqual(app_api.APP_VERSION, "2.7.0")
-        self.assertEqual(build_modern.APP_VERSION, "2.7.0")
+        self.assertEqual(app_api.APP_VERSION, "2.8.0")
+        self.assertEqual(build_modern.APP_VERSION, "2.8.0")
         repo = Path(__file__).resolve().parent.parent
         html = (repo / "web" / "index.html").read_text(encoding="utf-8")
         js = (repo / "web" / "script.js").read_text(encoding="utf-8")
-        self.assertIn("v2.7.0", html)
-        self.assertNotIn("v2.6.2", html)
+        self.assertIn("v2.8.0", html)
+        self.assertNotIn("v2.7.0", html)
         self.assertIn("inflightQueueMeta", js)
         self.assertIn("Word 目录拆解仅支持 .doc / .docx", js)
 

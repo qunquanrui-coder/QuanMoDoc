@@ -53,7 +53,7 @@ APP_DISPLAY_NAME = "泉墨工坊"
 APP_DESCRIPTION = "泉墨工坊 - 本地桌面文档工具箱"
 APP_COMPANY = "qunquanrui-coder"
 APP_COPYRIGHT = "Copyright (c) 2026 qunquanrui-coder. All rights reserved."
-APP_VERSION = os.environ.get("APP_VERSION", "2.7.0")
+APP_VERSION = os.environ.get("APP_VERSION", "2.8.0")
 
 DIST_DIR = ROOT / "dist"
 BUILD_DIR = ROOT / "build"
@@ -299,6 +299,7 @@ def build_pyinstaller_command(dist_dir: Optional[Path] = None) -> list[str]:
         "--hidden-import=core_ocr_extract",
         "--hidden-import=core_pdf2img",
         "--hidden-import=core_pdf2word",
+        "--hidden-import=core_pdf_bookmark",
         "--hidden-import=core_pdf_cleaner",
         "--hidden-import=core_pdf_link_fix",
         "--hidden-import=core_pdf_merge",
@@ -307,10 +308,12 @@ def build_pyinstaller_command(dist_dir: Optional[Path] = None) -> list[str]:
         "--hidden-import=core_pipeline",
         "--hidden-import=core_split",
         "--hidden-import=core_tender_check",
+        "--hidden-import=core_tender_index",
         "--hidden-import=core_unlock",
         "--hidden-import=core_word2pdf",
         "--hidden-import=core_word_format",
         "--hidden-import=core_word_merge",
+        "--hidden-import=core_word_replace",
         "--hidden-import=core_word_split",
     ]
 

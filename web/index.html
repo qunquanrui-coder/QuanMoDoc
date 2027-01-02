@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <title>泉墨工坊 · QuanMoDoc</title>
   <link rel="icon" type="image/png" href="assets/logo.png">
-  <link rel="stylesheet" href="style.css?v=23">
+  <link rel="stylesheet" href="style.css?v=24">
 </head>
 <body>
   <div class="toast-container" id="toast-container"></div>
@@ -29,7 +29,7 @@
       <div class="cmd-palette-list" id="cmd-palette-list"></div>
       <div class="cmd-palette-foot">
         <span>↑↓ 选择 · Enter 直达 · 点击 ★ 收藏常用工具</span>
-        <span>泉墨工坊 v2.7.0</span>
+        <span>泉墨工坊 v2.8.0</span>
       </div>
     </div>
   </div>
@@ -62,7 +62,7 @@
           <div class="brand-text">
             <div class="brand-title-row">
               <h2>泉墨工坊</h2>
-              <span class="version-pill" id="app-version">v2.7.0</span>
+              <span class="version-pill" id="app-version">v2.8.0</span>
             </div>
             <div class="brand-sub">QuanMoDoc · 本地文档工坊</div>
           </div>
@@ -75,7 +75,7 @@
             <span class="dot"></span>
             <span id="sys-status-text">本地引擎已就绪</span>
           </span>
-          <span id="sys-status-count">22 工具</span>
+          <span id="sys-status-count">25 工具</span>
         </div>
       </div>
 
@@ -104,11 +104,29 @@
 
         <div class="nav-group" data-group="doc">
           <span>文档处理</span>
-          <span class="nav-group-count">14</span>
+          <span class="nav-group-count">17</span>
         </div>
-        <a href="#" class="nav-item" title="标书防废标体检" data-group="doc" data-view="tender" data-keywords="标书 体检 合规 废标 串标 黑名单 脱敏 元数据 批注 修订 占位符 tender sanitize" onclick="switchView('tender', this); return false;">
+        <a href="#" class="nav-item" title="标书防废标体检" data-group="doc" data-view="tender" data-keywords="标书 体检 合规 废标 串标 黑名单 脱敏 大小写 金额 一致性 工期 质保期 元数据 批注 修订 占位符 tender sanitize" onclick="switchView('tender', this); return false;">
           <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><polyline points="9 12 11 14 15 10"></polyline></svg></span>
           <span class="nav-label">标书防废标体检</span>
+          <span class="nav-pill-tag">NEW</span>
+          <span class="nav-running-dot"></span>
+        </a>
+        <a href="#" class="nav-item" title="标书批量换皮" data-group="doc" data-view="wreplace" data-keywords="标书 批量 替换 换皮 word docx 项目名 编号 甲方 跨run wreplace replace" onclick="switchView('wreplace', this); return false;">
+          <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path><path d="M15 5l4 4"></path></svg></span>
+          <span class="nav-label">标书批量换皮</span>
+          <span class="nav-pill-tag">NEW</span>
+          <span class="nav-running-dot"></span>
+        </a>
+        <a href="#" class="nav-item" title="评标索引定位" data-group="doc" data-view="tenderindex" data-keywords="评标 索引 详见第 页码 定位 核验 校准 资格 评分表 tenderindex index" onclick="switchView('tenderindex', this); return false;">
+          <span class="nav-icon"><svg viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg></span>
+          <span class="nav-label">评标索引定位</span>
+          <span class="nav-pill-tag">NEW</span>
+          <span class="nav-running-dot"></span>
+        </a>
+        <a href="#" class="nav-item" title="PDF 书签整理" data-group="doc" data-view="pdfbookmark" data-keywords="pdf 书签 目录 大纲 偏移 导出 生成 pdfbookmark bookmark toc" onclick="switchView('pdfbookmark', this); return false;">
+          <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg></span>
+          <span class="nav-label">PDF 书签整理</span>
           <span class="nav-pill-tag">NEW</span>
           <span class="nav-running-dot"></span>
         </a>
@@ -124,7 +142,7 @@
           <span class="nav-pill-tag">NEW</span>
           <span class="nav-running-dot"></span>
         </a>
-        <a href="#" class="nav-item" title="PDF 水印与页码" data-group="doc" data-view="pdfwm" data-keywords="pdf 水印 页码 页脚 印章 装订 watermark" onclick="switchView('pdfwm', this); return false;">
+        <a href="#" class="nav-item" title="PDF 水印与页码" data-group="doc" data-view="pdfwm" data-keywords="pdf 水印 页码 页脚 印章 骑缝章 公章 分册 页码范围 装订 watermark cross_seal" onclick="switchView('pdfwm', this); return false;">
           <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"></path></svg></span>
           <span class="nav-label">PDF 水印与页码</span>
           <span class="nav-pill-tag">NEW</span>
@@ -146,7 +164,7 @@
           <span class="nav-label">空白页智能清理</span>
           <span class="nav-running-dot"></span>
         </a>
-        <a href="#" class="nav-item" title="扫描件去黑边" data-group="doc" data-view="pdfclean" data-keywords="扫描 去黑边 裁边 opencv pdfclean" onclick="switchView('pdfclean', this); return false;">
+        <a href="#" class="nav-item" title="扫描件去黑边" data-group="doc" data-view="pdfclean" data-keywords="扫描 去黑边 裁边 漂白 保红章 去灰底 手机拍 opencv pdfclean" onclick="switchView('pdfclean', this); return false;">
           <span class="nav-icon"><svg viewBox="0 0 24 24"><path d="M6 2v14a2 2 0 0 0 2 2h14"></path><path d="M18 22V8a2 2 0 0 0-2-2H2"></path></svg></span>
           <span class="nav-label">扫描件去黑边</span>
           <span class="nav-running-dot"></span>
@@ -198,7 +216,7 @@
           <span class="nav-pill-tag">NEW</span>
           <span class="nav-running-dot"></span>
         </a>
-        <a href="#" class="nav-item" title="图像转 PDF" data-group="conv" data-view="i2p" data-keywords="图片 图像 转 pdf 合并 i2p jpg png" onclick="switchView('i2p', this); return false;">
+        <a href="#" class="nav-item" title="图像转 PDF" data-group="conv" data-view="i2p" data-keywords="图片 图像 转 pdf 合并 证照 身份证 拼版 a4 漂白 保红章 i2p jpg png" onclick="switchView('i2p', this); return false;">
           <span class="nav-icon"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg></span>
           <span class="nav-label">图像转 PDF</span>
           <span class="nav-running-dot"></span>
@@ -265,21 +283,21 @@
           <div class="dashboard-grid">
             <div class="hero-panel">
               <div>
-                <div class="panel-kicker" id="hero-version-kicker">QUANMODOC WORKBENCH · v2.7.0</div>
-                <h3>21 项本地文档引擎 + 自动化流水线已就绪</h3>
-                <p>专为标书与政企文档打造：内置标书防废标体检脱敏、交付级 Word 排版规整、PDF 按卷拆分/水印/合并、PP-OCRv5/v6 多进程 AI 识别与一键合规流水线。</p>
+                <div class="panel-kicker" id="hero-version-kicker">QUANMODOC WORKBENCH · v2.8.0</div>
+                <h3>24 项本地文档引擎 + 自动化流水线已就绪</h3>
+                <p>专为标书与政企文档打造：内置防废标体检（含大小写金额/参数核验）、Word 批量换皮、评标索引页码校准、保红章漂白、证照 A4 拼版、PDF 骑缝章/书签管理、PP-OCRv5/v6 多进程识别与一键合规流水线。</p>
               </div>
               <div class="hero-badges">
                 <span class="hero-badge">防废标体检脱敏</span>
-                <span class="hero-badge">Word 成品排版</span>
-                <span class="hero-badge">多进程 AI OCR</span>
+                <span class="hero-badge">批量换皮/索引校准</span>
+                <span class="hero-badge">保红章漂白/骑缝章</span>
                 <span class="hero-badge">一键合规流水线</span>
               </div>
             </div>
             <div class="metric-card metric-violet">
               <span>文档处理</span>
-              <strong>14</strong>
-              <small>体检 / 排版 / 外链 / 水印 / 瘦身</small>
+              <strong>17</strong>
+              <small>体检 / 换皮 / 索引 / 书签 / 骑缝章</small>
             </div>
             <div class="metric-card metric-cyan">
               <span>转换与 AI 识别</span>
@@ -400,12 +418,12 @@
           </div>
         </div>
 
-        <!-- 扫描件去黑边 -->
+        <!-- 扫描件去黑边与漂白 -->
         <div id="view-pdfclean" class="tool-view">
           <div class="glass-card">
             <div class="tool-tip">
               <span class="tool-tip-dot"></span>
-              <span>采用灰度轮廓分析自动识别扫描仪黑边并用纯白遮盖；遇到全页外框或边界不确定时会自动保留原页面，避免误遮正文。</span>
+              <span>采用灰度轮廓分析自动识别扫描仪黑边并用纯白遮盖（内置贴边表格保护）；可选开启<strong>保红章去灰底漂白</strong>，消除手机拍照/老扫描仪的纸张发黄与阴影，同时完整保留红色公章原色与目录书签。</span>
             </div>
             <div class="form-grid">
               <div class="dropzone-picker">
@@ -420,10 +438,23 @@
                 </div>
                 <div class="path-meta" id="meta-pdfclean-path"></div>
               </div>
+              <div class="input-group">
+                <label>去灰底漂白</label>
+                <select id="pdfclean-whiten" onchange="syncPdfCleanUI()">
+                  <option value="none">关闭（仅无损遮盖黑边，最快）</option>
+                  <option value="light">轻度漂白 · 保红章（保留较多纸纹细节）</option>
+                  <option value="standard">标准漂白 · 保红章（推荐，去手机灰底阴影）</option>
+                  <option value="strong">强力漂白 · 保红章（重度灰暗/发黄件）</option>
+                </select>
+                <span id="pdfclean-dpi-wrap" style="display:none;align-items:center;gap:6px">
+                  <label style="width:auto">渲染 DPI</label>
+                  <input type="number" id="pdfclean-dpi" value="180" min="100" max="300" style="width:74px;min-width:74px;flex:0 0 auto">
+                </span>
+              </div>
             </div>
             <div class="action-bar">
-              <span class="action-bar-note">单文件输出至同目录 *_去边.pdf，文件夹输出至「已去边」子目录</span>
-              <button type="button" class="btn-primary" onclick="execTask('pdfclean', this)">智能识别并去黑边</button>
+              <span class="action-bar-note">单文件另存为 *_去边.pdf 或 *_去边漂白.pdf，文件夹输出至对应子目录</span>
+              <button type="button" class="btn-primary" onclick="execTask('pdfclean', this)">执行去黑边 / 保红章漂白</button>
             </div>
           </div>
         </div>
@@ -951,12 +982,12 @@
           </div>
         </div>
 
-        <!-- 图像转 PDF -->
+        <!-- 图像转 PDF 与证照拼版 -->
         <div id="view-i2p" class="tool-view">
           <div class="glass-card">
             <div class="tool-tip">
               <span class="tool-tip-dot"></span>
-              <span>支持 JPG / PNG / BMP / WebP / TIFF，按自然数字顺序无损打包合并；透明 PNG 自动补白底，自动校正手机拍照 EXIF 方向。</span>
+              <span>支持 JPG / PNG / BMP / WebP / TIFF 自然排序合并，自动校正 EXIF 方向与透明补白；支持<strong>证照 A4 2合1（身份证正反面/资质证书）</strong>、<strong>4合1 拼版</strong>及拼版前<strong>保红章去灰底漂白</strong>。</span>
             </div>
             <div class="form-grid">
               <div class="dropzone-picker">
@@ -970,10 +1001,26 @@
                 </div>
                 <div class="path-meta" id="meta-i2p-path"></div>
               </div>
+              <div class="input-group">
+                <label>拼版模式</label>
+                <select id="i2p-layout">
+                  <option value="original">原图 1 页 1 张（保持原始物理尺寸）</option>
+                  <option value="a4_1up">标准 A4 · 1 页 1 张（统一 A4 居中留白）</option>
+                  <option value="a4_2up">证照 2 合 1（A4 上下两张 · 身份证正反面/证书）</option>
+                  <option value="a4_4up">证照 4 合 1（A4 四宫格 · 社保/执业证/小票）</option>
+                </select>
+                <label style="width:auto;margin-left:8px">保红章漂白</label>
+                <select id="i2p-whiten" style="max-width:170px">
+                  <option value="none">关闭（原图）</option>
+                  <option value="light">轻度漂白</option>
+                  <option value="standard">标准漂白（推荐）</option>
+                  <option value="strong">强力漂白</option>
+                </select>
+              </div>
             </div>
             <div class="action-bar">
-              <span class="action-bar-note">每个含图目录将自动生成与目录同名的 PDF 文件</span>
-              <button type="button" class="btn-primary" onclick="execTask('i2p', this)">自然排序合并 PDF</button>
+              <span class="action-bar-note">每个含图目录将自动生成与目录同名的 PDF 文件（绝不覆盖同名旧文件）</span>
+              <button type="button" class="btn-primary" onclick="execTask('i2p', this)">自然排序合并 / 拼版 PDF</button>
             </div>
           </div>
         </div>
@@ -1225,9 +1272,10 @@
 
               <div class="input-group">
                 <label>加印模式</label>
-                <select id="pdfwm-mode" onchange="syncWatermarkUI()">
+                <select id="pdfwm-mode" onchange="onWatermarkModeChange()">
                   <option value="text">文字水印（可叠加页码）</option>
                   <option value="image">图片 / 印章水印（可叠加页码）</option>
+                  <option value="cross_seal">骑缝章（按页数自动等分切片贴边）</option>
                   <option value="pagenum">仅添加页码装订</option>
                 </select>
               </div>
@@ -1252,13 +1300,28 @@
 
               <div id="pdfwm-image-opts" class="form-grid" style="display:none">
                 <div class="input-group">
-                  <label>水印图片</label>
+                  <label>水印 / 公章图</label>
                   <div class="field-with-clear">
-                    <input type="text" id="pdfwm-image" readonly placeholder="选择 PNG / JPG / WebP 水印图或印章">
+                    <input type="text" id="pdfwm-image" readonly placeholder="选择 PNG / JPG / WebP 印章图（白底红章自动抠透明）">
                     <button type="button" class="clear-input-btn" title="清空" onclick="clearField('pdfwm-image')">×</button>
                   </div>
                   <button type="button" class="btn-secondary" onclick="selectFile('pdfwm-image', 'image')">选图片</button>
                 </div>
+              </div>
+
+              <div id="pdfwm-cross-opts" class="input-group" style="display:none">
+                <label>骑缝章参数</label>
+                <select id="pdfwm-cross-edge" style="width:110px;min-width:100px;flex:0 0 auto">
+                  <option value="right">右边缘骑缝</option>
+                  <option value="left">左边缘骑缝</option>
+                </select>
+                <label style="width:auto">公章直径(mm)</label>
+                <input type="number" id="pdfwm-cross-dia" value="42" min="18" max="90" style="width:68px;min-width:68px;flex:0 0 auto">
+                <label style="width:auto">垂直位置(%)</label>
+                <input type="number" id="pdfwm-cross-y" value="50" min="15" max="85" style="width:68px;min-width:68px;flex:0 0 auto">
+                <label style="width:auto">分册页数</label>
+                <input type="number" id="pdfwm-cross-batch" value="0" min="0" max="500" title="0=全本合盖1枚骑缝章，如填30则每30页循环1枚" style="width:68px;min-width:68px;flex:0 0 auto">
+                <span class="inline-hint">0=全本合一</span>
               </div>
 
               <div id="pdfwm-style-opts" class="input-group">
@@ -1269,9 +1332,11 @@
                   <label style="width:auto">字号</label>
                   <input type="number" id="pdfwm-fontsize" value="30" min="8" max="140" style="width:68px;min-width:68px;flex:0 0 auto">
                 </span>
-                <label style="width:auto">角度</label>
-                <input type="number" id="pdfwm-angle" value="35" min="-180" max="180" style="width:68px;min-width:68px;flex:0 0 auto">
-                <label class="checkbox-pill">
+                <span id="pdfwm-angle-wrap" style="display:inline-flex;align-items:center;gap:8px">
+                  <label style="width:auto">角度</label>
+                  <input type="number" id="pdfwm-angle" value="35" min="-180" max="180" style="width:68px;min-width:68px;flex:0 0 auto">
+                </span>
+                <label class="checkbox-pill" id="pdfwm-tiled-wrap">
                   <input type="checkbox" id="pdfwm-tiled" checked onchange="syncWatermarkUI()">
                   <span>全页平铺矩阵</span>
                 </label>
@@ -1285,10 +1350,15 @@
                     <option value="bottom_left">左下角</option>
                   </select>
                 </span>
-                <label class="checkbox-pill">
+                <label class="checkbox-pill" id="pdfwm-underlay-wrap">
                   <input type="checkbox" id="pdfwm-underlay">
                   <span>底层水印</span>
                 </label>
+              </div>
+
+              <div class="input-group" id="pdfwm-range-wrap">
+                <label>指定页码</label>
+                <input type="text" id="pdfwm-page-range" placeholder="可选：仅在指定页加水印/盖章，如 1,3,5-8（留空表示全部页）">
               </div>
 
               <div class="checkbox-row">
@@ -1650,7 +1720,25 @@
                 </div>
               </div>
 
+              <div class="input-group">
+                <label>规则方案</label>
+                <select id="tender-preset-select" onchange="applyTenderRulePreset(this.value)" style="max-width:220px">
+                  <option value="">选择已保存的体检规则方案...</option>
+                </select>
+                <input type="text" id="tender-preset-name" placeholder="输入方案名（如 2026智慧政务项目）" style="max-width:210px">
+                <button type="button" class="btn-secondary" onclick="saveTenderRulePreset()">保存方案</button>
+                <button type="button" class="btn-secondary" onclick="deleteTenderRulePreset()">删除</button>
+              </div>
+
               <div class="checkbox-row">
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="tender-chk-amount" checked>
+                  <span>大小写金额精确核验（差额 > 0.01元标高危）</span>
+                </label>
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="tender-chk-param" checked>
+                  <span>关键参数前后一致性（总价/工期/质保期/有效期）</span>
+                </label>
                 <label class="checkbox-pill">
                   <input type="checkbox" id="tender-chk-ph" checked>
                   <span>未填占位符（XXX / ____ / 待补充 / TODO）</span>
@@ -1716,6 +1804,211 @@
               <div style="display:flex;gap:10px;flex-wrap:wrap">
                 <button type="button" class="btn-secondary" onclick="execTask('tendersan', this)">一键防串标脱敏清理</button>
                 <button type="button" class="btn-primary" onclick="execTask('tender', this)">开始标书防废标体检</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- NEW v2.8.0: 标书多文档安全批量换皮替换 -->
+        <div id="view-wreplace" class="tool-view">
+          <div class="glass-card">
+            <div class="tool-tip">
+              <span class="tool-tip-dot"></span>
+              <span>与「标书防废标体检」形成闭环：在 OOXML 底层执行<strong>跨 Run 字符级无损批量替换</strong>（覆盖正文、表格、页眉页脚、文本框与脚注尾注），保留原字体字号与图片，单次联合扫描杜绝链式串改，原文件零改动。</span>
+            </div>
+            <div class="form-grid">
+              <div class="dropzone-picker">
+                <div class="input-group">
+                  <label>目标 Word</label>
+                  <div class="field-with-clear">
+                    <input type="text" id="wreplace-path" readonly placeholder="选择单个 .docx 或包含多份标书的文件夹（支持直接拖拽）">
+                    <button type="button" class="clear-input-btn" title="清空" onclick="clearField('wreplace-path')">×</button>
+                  </div>
+                  <button type="button" class="btn-secondary" onclick="selectFile('wreplace-path', 'docx')">选文件</button>
+                  <button type="button" class="btn-secondary" onclick="selectFolder('wreplace-path')">选文件夹</button>
+                </div>
+                <div class="path-meta" id="meta-wreplace-path"></div>
+              </div>
+
+              <div class="input-group">
+                <label>替换方案</label>
+                <select id="wreplace-preset-select" onchange="applyWreplacePreset(this.value)" style="max-width:220px">
+                  <option value="">选择已保存的项目替换方案...</option>
+                </select>
+                <input type="text" id="wreplace-preset-name" placeholder="方案名（如 某局二期换皮）" style="max-width:190px">
+                <button type="button" class="btn-secondary" onclick="saveWreplacePreset()">保存方案</button>
+                <button type="button" class="btn-secondary" onclick="deleteWreplacePreset()">删除</button>
+                <button type="button" class="btn-secondary" onclick="addWreplaceRuleRow()">＋ 添加一行</button>
+              </div>
+
+              <div class="wreplace-rules-box" id="wreplace-rules-list"></div>
+
+              <div class="checkbox-row">
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="wreplace-tables" checked>
+                  <span>替换表格与嵌套表格</span>
+                </label>
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="wreplace-hf" checked>
+                  <span>替换页眉 / 页脚</span>
+                </label>
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="wreplace-tb" checked>
+                  <span>替换文本框</span>
+                </label>
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="wreplace-case">
+                  <span>区分英文大小写</span>
+                </label>
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="wreplace-rec">
+                  <span>递归子目录</span>
+                </label>
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="wreplace-report" checked>
+                  <span>导出替换明细 Excel</span>
+                </label>
+              </div>
+
+              <div class="tender-report-box" id="wreplace-report-box">
+                <div class="tender-report-head">
+                  <div class="tender-stat-pills" id="wreplace-stat-pills"></div>
+                  <button type="button" class="queue-mini-btn" onclick="closeWreplaceReport()">收起明细</button>
+                </div>
+                <div class="tender-report-list" id="wreplace-report-list"></div>
+              </div>
+            </div>
+            <div class="action-bar">
+              <span class="action-bar-note">建议先点「只读预演」核对命中处数与上下文，再正式另存为 *_已替换.docx</span>
+              <div style="display:flex;gap:10px;flex-wrap:wrap">
+                <button type="button" class="btn-secondary" onclick="previewWordReplaceAction(this)">只读预演扫描</button>
+                <button type="button" class="btn-primary" onclick="execTask('wreplace', this)">执行安全批量替换</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- NEW v2.8.0: 评标索引表 / 详见第 XX 页自动定位与校验 -->
+        <div id="view-tenderindex" class="tool-view">
+          <div class="glass-card">
+            <div class="tool-tip">
+              <span class="tool-tip-dot"></span>
+              <span>告别定稿前熬夜手翻 PDF 核对「详见第 XX 页」：支持按关键词清单自动检索真实物理/逻辑页码（书签优先 + 跨行全文匹配），也支持直接导入 Word/Excel 评标索引表<strong>自动查错并一键校准回填页码</strong>。</span>
+            </div>
+            <div class="form-grid">
+              <div class="dropzone-picker">
+                <div class="input-group">
+                  <label>定稿 PDF</label>
+                  <div class="field-with-clear">
+                    <input type="text" id="tenderindex-pdf" readonly placeholder="选择已定稿的 PDF 标书（扫描件请先跑 PDF OCR 增强）">
+                    <button type="button" class="clear-input-btn" title="清空" onclick="clearField('tenderindex-pdf')">×</button>
+                  </div>
+                  <button type="button" class="btn-secondary" onclick="selectFile('tenderindex-pdf', 'pdf')">选 PDF</button>
+                </div>
+                <div class="path-meta" id="meta-tenderindex-pdf"></div>
+              </div>
+
+              <div class="input-group">
+                <label>工作模式</label>
+                <select id="tenderindex-mode" onchange="syncTenderIndexUI()">
+                  <option value="locate">关键词清单 → 自动生成评标索引页码</option>
+                  <option value="verify">已有 Word/Excel 索引表 → 自动核验并校准页码</option>
+                </select>
+                <label style="width:auto;margin-left:8px">页码偏移</label>
+                <input type="number" id="tenderindex-offset" value="0" min="-500" max="500" title="例如封面+目录共4页不计正文页码，填4则物理第5页记为第1页" style="width:76px;min-width:76px;flex:0 0 auto">
+                <span class="inline-hint">封面/目录占页数（默认0=物理页码）</span>
+              </div>
+
+              <div id="tenderindex-locate-box" class="form-grid">
+                <div class="tender-term-card">
+                  <label for="tenderindex-keywords">评审条目 / 资质关键词清单（每行一条；支持 `条目 :: 词1|同义词2` 与 `词A+词B` 同页组合）</label>
+                  <textarea id="tenderindex-keywords" rows="5" placeholder="营业执照 :: 营业执照|统一社会信用代码&#10;ISO9001 :: ISO9001|质量管理体系认证&#10;项目经理社保 :: 社会保险+项目经理&#10;同类项目业绩合同"></textarea>
+                </div>
+              </div>
+
+              <div id="tenderindex-verify-box" class="form-grid" style="display:none">
+                <div class="dropzone-picker">
+                  <div class="input-group">
+                    <label>索引表文档</label>
+                    <div class="field-with-clear">
+                      <input type="text" id="tenderindex-table" readonly placeholder="选择包含「详见第 XX 页」或「页码」列的 .docx / .xlsx 索引表">
+                      <button type="button" class="clear-input-btn" title="清空" onclick="clearField('tenderindex-table')">×</button>
+                    </div>
+                    <button type="button" class="btn-secondary" onclick="selectFile('tenderindex-table', 'docx_xlsx')">选表格</button>
+                  </div>
+                  <div class="path-meta" id="meta-tenderindex-table"></div>
+                </div>
+                <div class="checkbox-row">
+                  <label class="checkbox-pill">
+                    <input type="checkbox" id="tenderindex-autofix" checked>
+                    <span>自动回填占位符与修正错位页码，另存为 *_页码已校准（绝不覆盖原文件）</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="checkbox-row">
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="tenderindex-export-xlsx" checked>
+                  <span>导出着色 Excel 索引 / 核验报告</span>
+                </label>
+              </div>
+
+              <div class="tender-report-box" id="tenderindex-report-box">
+                <div class="tender-report-head">
+                  <div class="tender-stat-pills" id="tenderindex-stat-pills"></div>
+                  <div style="display:flex;gap:6px">
+                    <button type="button" class="queue-mini-btn" onclick="copyTenderIndexResult()">一键复制索引</button>
+                    <button type="button" class="queue-mini-btn" onclick="closeTenderIndexReport()">收起</button>
+                  </div>
+                </div>
+                <div class="tender-report-list" id="tenderindex-report-list"></div>
+              </div>
+            </div>
+            <div class="action-bar">
+              <span class="action-bar-note">所有核验与校准均在本地离线完成，原文件零改动</span>
+              <button type="button" class="btn-primary" id="tenderindex-submit-btn" onclick="execTask('tenderindex', this)">开始自动定位索引页码</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- NEW v2.8.0: PDF 书签整理与页码校准 -->
+        <div id="view-pdfbookmark" class="tool-view">
+          <div class="glass-card">
+            <div class="tool-tip">
+              <span class="tool-tip-dot"></span>
+              <span>无需 Acrobat 或付费软件：一键读取、编辑、批量导入 PDF 多级目录书签，支持<strong>插入封面后全书签页码整体偏移 (+N/-N)</strong>、从无书签 PDF 智能识别章节生成书签，以及导出带起止页码统计的 Excel 目录表。</span>
+            </div>
+            <div class="form-grid">
+              <div class="dropzone-picker">
+                <div class="input-group">
+                  <label>目标 PDF</label>
+                  <div class="field-with-clear">
+                    <input type="text" id="pdfbookmark-path" readonly placeholder="选择单个 PDF 文件（支持直接拖拽）">
+                    <button type="button" class="clear-input-btn" title="清空" onclick="clearField('pdfbookmark-path')">×</button>
+                  </div>
+                  <button type="button" class="btn-secondary" onclick="selectFile('pdfbookmark-path', 'pdf')">选 PDF</button>
+                  <button type="button" class="btn-secondary" onclick="readPdfBookmarksAction(this)">读取现有书签</button>
+                </div>
+                <div class="path-meta" id="meta-pdfbookmark-path"></div>
+              </div>
+
+              <div class="input-group">
+                <label>整体偏移</label>
+                <input type="number" id="pdfbookmark-offset" value="0" min="-5000" max="5000" style="width:92px;min-width:92px;flex:0 0 auto">
+                <span class="inline-hint">例如前面插入 3 页封面后填 <code>3</code>（负数为前移）；书签框留空时可直接平移现有富书签</span>
+              </div>
+
+              <div class="tender-term-card">
+                <label for="pdfbookmark-editor">目录书签树（每行格式：<code>标题&lt;Tab&gt;页码</code>，每 2 个空格缩进代表下一层级，也支持 <code>## 二级标题 5</code>）</label>
+                <textarea id="pdfbookmark-editor" rows="9" style="font-family:var(--font-mono);font-size:0.8rem" placeholder="第一章 投标函及资格证明&#9;1&#10;  1.1 营业执照&#9;3&#10;  1.2 资质证书&#9;5&#10;第二章 技术方案&#9;12"></textarea>
+              </div>
+            </div>
+            <div class="action-bar">
+              <span class="action-bar-note">另存为 *_已整理书签.pdf，原文件零改动</span>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button type="button" class="btn-secondary" onclick="exportPdfBookmarksExcelAction(this)">导出 Excel 目录表</button>
+                <button type="button" class="btn-secondary" onclick="autoGenPdfBookmarksAction(this)">智能识别章节生成</button>
+                <button type="button" class="btn-primary" onclick="execTask('pdfbookmark', this)">写入书签并保存 PDF</button>
               </div>
             </div>
           </div>
@@ -1864,6 +2157,19 @@
                 <label style="width:auto;margin-left:8px">合并名称</label>
                 <input type="text" id="pipe-merge-name" value="流水线合并.pdf" style="width:160px;min-width:140px;flex:0 0 auto">
               </div>
+              <div class="input-group" id="pipe-pdfclean-opts" style="display:none">
+                <label>去边漂白</label>
+                <select id="pipe-clean-whiten" onchange="syncPipelineUI()">
+                  <option value="none">仅去黑边（不漂白，保留原页矢量/文本）</option>
+                  <option value="light">去黑边 + 保红章漂白（轻度）</option>
+                  <option value="standard">去黑边 + 保红章漂白（标准推荐）</option>
+                  <option value="strong">去黑边 + 保红章漂白（强力）</option>
+                </select>
+                <span id="pipe-clean-dpi-wrap" style="display:none;align-items:center;gap:6px">
+                  <label style="width:auto;margin-left:8px">漂白 DPI</label>
+                  <input type="number" id="pipe-clean-dpi" value="180" min="100" max="300" style="width:74px;min-width:74px;flex:0 0 auto">
+                </span>
+              </div>
               <div class="input-group" id="pipe-wm-opts" style="display:none">
                 <label>页码水印</label>
                 <label style="width:auto">跳过前 N 页（封面/目录）</label>
@@ -1926,6 +2232,9 @@
           <select class="relay-select" id="result-relay-select" style="display:none" onchange="relayOutputToTool(this)">
             <option value="">继续送到下一个工具...</option>
             <option value="tender">→ 标书防废标体检</option>
+            <option value="wreplace">→ 标书批量换皮</option>
+            <option value="tenderindex">→ 评标索引定位</option>
+            <option value="pdfbookmark">→ PDF 书签整理</option>
             <option value="pipeline">→ 自动化流水线</option>
             <option value="wfmt">→ Word 排版规整</option>
             <option value="pdfmerge">→ PDF 合并与整理</option>
@@ -1975,6 +2284,6 @@
     </main>
   </div>
 
-  <script src="script.js?v=23"></script>
+  <script src="script.js?v=24"></script>
 </body>
 </html>

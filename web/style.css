@@ -3001,6 +3001,55 @@ button.tender-pill {
   font-weight: 600;
 }
 
+.wreplace-rules-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.wreplace-rule-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.wreplace-rule-row input {
+  flex: 1;
+  min-width: 120px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+  color: var(--text-strong);
+  font-family: var(--font-sans);
+  font-size: 0.83rem;
+  outline: none;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.wreplace-rule-row input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+#pdfbookmark-editor {
+  min-height: 180px;
+  max-height: 460px;
+}
+
+.wreplace-arrow {
+  color: var(--accent);
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
 /* ==================== Responsive ==================== */
 @media (max-width: 1120px) {
   .sidebar { width: 240px; }

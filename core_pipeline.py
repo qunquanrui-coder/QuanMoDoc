@@ -837,7 +837,7 @@ def _validate_pipeline_options(step_list: Sequence[str], opts: Dict[str, Any]) -
     """在执行耗时的上游步骤前统一校验下游步骤关键参数，避免跑完半程才因参数无效中止。"""
     if "watermark" in step_list:
         wm_mode = str(_opt_or_default(opts, "wm_mode", "pagenum")).strip().lower()
-        if wm_mode not in ("text", "image", "pagenum"):
+        if wm_mode not in ("text", "image", "pagenum", "cross_seal"):
             raise ValueError(f"流水线水印模式无效: {wm_mode}")
         raw_wm_text = opts.get("wm_text")
         wm_text = ("内部资料" if raw_wm_text is None else str(raw_wm_text)).strip()
@@ -856,18 +856,18 @@ def _validate_pipeline_options(step_list: Sequence[str], opts: Dict[str, Any]) -
 
         if wm_mode == "text" and not wm_text and not add_pn:
             raise ValueError("流水线文字水印内容不能为空（或开启「同时添加页码」）")
-        if wm_mode == "image":
+        if wm_mode in ("image", "cross_seal"):
             raw_img = str(opts.get("wm_image_path") or "").strip()
             if not raw_img:
-                raise ValueError("流水线图片水印未选择水印图片文件")
+                raise ValueError("流水线图片水印/骑缝章未选择印章图片文件")
             if not Path(raw_img).resolve().is_file():
-                raise ValueError(f"流水线水印图片文件不存在: {raw_img}")
+                raise ValueError(f"流水线水印/骑缝章图片文件不存在: {raw_img}")
 
         if wm_mode != "pagenum":
-            for lbl, key, lo, hi, default in (
-                ("水印透明度", "wm_opacity", 0.03, 1.0, 0.16),
-                ("水印角度", "wm_angle", -180.0, 180.0, 35.0),
-            ):
+            check_items = [("水印透明度", "wm_opacity", 0.03, 1.0, 0.16)]
+            if wm_mode != "cross_seal":
+                check_items.append(("水印角度", "wm_angle", -180.0, 180.0, 35.0))
+            for lbl, key, lo, hi, default in check_items:
                 val = _opt_or_default(opts, key, default)
                 if isinstance(val, bool):
                     raise ValueError(f"流水线{lbl}格式无效")
@@ -877,6 +877,36 @@ def _validate_pipeline_options(step_list: Sequence[str], opts: Dict[str, Any]) -
                     raise ValueError(f"流水线{lbl}格式无效")
                 if not (math.isfinite(fv) and lo <= fv <= hi):
                     raise ValueError(f"流水线{lbl}必须在 {lo} ~ {hi} 之间")
+            if wm_mode == "cross_seal":
+                edge_v = str(_opt_or_default(opts, "wm_cross_seal_edge", "right")).strip().lower()
+                if edge_v not in ("right", "left"):
+                    raise ValueError("流水线骑缝章盖章边缘仅支持 right 或 left")
+                for lbl, key, lo, hi, default in (
+                    ("骑缝章垂直位置", "wm_cross_seal_y_pct", 15.0, 85.0, 50.0),
+                    ("骑缝章直径(mm)", "wm_cross_seal_diameter_mm", 18.0, 90.0, 42.0),
+                ):
+                    val = _opt_or_default(opts, key, default)
+                    if isinstance(val, bool):
+                        raise ValueError(f"流水线{lbl}格式无效")
+                    try:
+                        fv = float(val)
+                    except (TypeError, ValueError, OverflowError):
+                        raise ValueError(f"流水线{lbl}格式无效")
+                    if not (math.isfinite(fv) and lo <= fv <= hi):
+                        raise ValueError(f"流水线{lbl}必须在 {lo} ~ {hi} 之间")
+                b_raw = _opt_or_default(opts, "wm_cross_seal_per_batch", 0)
+                if isinstance(b_raw, bool):
+                    raise ValueError("流水线骑缝章分册页数格式无效")
+                try:
+                    bf = float(b_raw)
+                    if not (math.isfinite(bf) and bf.is_integer()) or int(bf) < 0 or int(bf) == 1:
+                        raise ValueError("invalid")
+                except (TypeError, ValueError, OverflowError):
+                    raise ValueError("流水线骑缝章分册页数必须为 0 或 >= 2 的整数")
+            raw_pr = str(opts.get("wm_page_range") or "").strip()
+            if raw_pr:
+                import core_pdf_watermark
+                core_pdf_watermark._parse_page_range_set(raw_pr, 0, validate_only=True)
             if wm_mode == "text":
                 fs_raw = _opt_or_default(opts, "wm_font_size", 30)
                 if isinstance(fs_raw, bool):
@@ -902,6 +932,21 @@ def _validate_pipeline_options(step_list: Sequence[str], opts: Dict[str, Any]) -
                 raise ValueError("流水线起始页码必须为大于等于 1 的整数")
             if not (math.isfinite(pn_f) and 6.0 <= pn_f <= 36.0):
                 raise ValueError("流水线页码字号必须在 6 ~ 36 磅之间")
+
+    if "pdfclean" in step_list:
+        w_mode = str(_opt_or_default(opts, "clean_whiten_mode", "none")).strip().lower()
+        if w_mode not in ("none", "light", "standard", "strong"):
+            raise ValueError(f"流水线扫描件漂白强度无效: {w_mode}")
+        if w_mode != "none":
+            dpi_raw = _opt_or_default(opts, "clean_whiten_dpi", 180)
+            if isinstance(dpi_raw, bool):
+                raise ValueError("流水线扫描件漂白 DPI 格式无效")
+            try:
+                df = float(dpi_raw)
+                if not (math.isfinite(df) and df.is_integer() and 100 <= int(df) <= 300):
+                    raise ValueError("range")
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError("流水线扫描件漂白 DPI 必须为 100 ~ 300 之间的整数")
 
     if "compress" in step_list:
         comp_unit = str(_opt_or_default(opts, "comp_unit", "MB")).strip().upper()
@@ -1025,7 +1070,11 @@ def _run_step_on_file(
         )
     elif step_id == "pdfclean":
         import core_pdf_cleaner
-        res = core_pdf_cleaner.run_pdf_cleaner(str(file_path))
+        res = core_pdf_cleaner.run_pdf_cleaner(
+            str(file_path),
+            whiten_mode=str(_opt_or_default(opts, "clean_whiten_mode", "none")),
+            whiten_dpi=_opt_or_default(opts, "clean_whiten_dpi", 180),
+        )
     elif step_id == "rmblank":
         import core_blank_page
         res = core_blank_page.run_rm_blank(str(file_path), detect_scanned_blank=_opt_bool(opts, "rmblank_scanned", False))
@@ -1033,12 +1082,14 @@ def _run_step_on_file(
         import core_pdf_watermark
         raw_wm_text = opts.get("wm_text")
         wm_text = "内部资料" if raw_wm_text is None else str(raw_wm_text)
+        wm_mode_val = str(_opt_or_default(opts, "wm_mode", "pagenum")).strip().lower()
+        default_op = 0.88 if wm_mode_val == "cross_seal" else 0.16
         res = core_pdf_watermark.run_pdf_watermark(
             str(file_path),
-            mode=str(_opt_or_default(opts, "wm_mode", "pagenum")),
+            mode=wm_mode_val,
             text=wm_text,
             image_path=str(opts.get("wm_image_path") or ""),
-            opacity=_opt_or_default(opts, "wm_opacity", 0.16),
+            opacity=_opt_or_default(opts, "wm_opacity", default_op),
             font_size=_opt_or_default(opts, "wm_font_size", 30),
             angle=_opt_or_default(opts, "wm_angle", 35),
             color_hex=str(_opt_or_default(opts, "wm_color", "#64748b")),
@@ -1053,6 +1104,11 @@ def _run_step_on_file(
             stamp_position=str(_opt_or_default(opts, "wm_stamp_pos", "center")),
             page_num_font_size=_opt_or_default(opts, "wm_pn_font_size", 10.5),
             underlay=_opt_bool(opts, "wm_underlay", False),
+            page_range=str(opts.get("wm_page_range") or ""),
+            cross_seal_edge=str(_opt_or_default(opts, "wm_cross_seal_edge", "right")),
+            cross_seal_y_pct=_opt_or_default(opts, "wm_cross_seal_y_pct", 50),
+            cross_seal_diameter_mm=_opt_or_default(opts, "wm_cross_seal_diameter_mm", 42),
+            cross_seal_per_batch=_opt_or_default(opts, "wm_cross_seal_per_batch", 0),
         )
     elif step_id == "ocr":
         import core_ocr
